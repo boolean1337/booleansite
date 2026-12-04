@@ -547,6 +547,10 @@ function removeDummy(d){scene.remove(d.g);const i=DUMMIES.indexOf(d);if(i>=0)DUM
 const xrRays=[],xrControllers=[];
 // XR rig keeps the headset and tracked controllers in the same world-space frame as the player.
 const xrRig=new T.Group();xrRig.position.set(player.x,0,player.z);scene.add(xrRig);
+// The XR camera and both tracked controllers must share ONE rig transform.
+// Previously only controllers were offset to the spawn while the headset stayed
+// at the WebXR origin, making the avatar appear elsewhere on the map.
+xrRig.add(cam);cam.position.set(0,0,0);cam.rotation.set(0,0,0);
 const laserMat=new T.LineBasicMaterial({color:0x70eaff,transparent:true,opacity:.9});
 for(let i=0;i<2;i++){
  const c=renderer.xr.getController(i),g=renderer.xr.getControllerGrip(i);
@@ -636,7 +640,9 @@ vrButton.onclick=async()=>{
  loading.style.display='flex';bar.style.width='15%';msg.textContent='Загрузка Three.js и геометрии…';
  try{
   renderer.xr.setReferenceSpaceType('local-floor');
-  cam.position.set(player.x,0,player.z);xrRig.position.set(player.x,0,player.z);
+  // Reset the rig at the actual avatar spawn. The camera's local pose is supplied
+  // by WebXR; do not independently move the camera to the map origin.
+  xrRig.position.set(player.x,0,player.z);cam.position.set(0,0,0);cam.rotation.set(0,0,0);
   await new Promise(r=>setTimeout(r,250));bar.style.width='55%';msg.textContent='Подготовка мира и физики…';
   await new Promise(r=>setTimeout(r,250));bar.style.width='85%';msg.textContent='Подключение VR-контроллеров…';
   const session=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor','bounded-floor','hand-tracking']});
@@ -750,11 +756,15 @@ function loop(now){const dt=Math.min(.05,(now-last)/1000);last=now;const ds=dt*C
  // камера
  if(first){const c=camFrame(pl);cam.position.set(c.pos.x,c.pos.y,c.pos.z);_va.set(c.pos.x+c.fw.x,c.pos.y+c.fw.y,c.pos.z+c.fw.z);cam.up.set(c.up.x,c.up.y,c.up.z);cam.lookAt(_va)}
  else{const c=pl.P[1].p,sy=Math.sin(pl.yaw),cy=Math.cos(pl.yaw);cam.up.set(0,1,0);
+  // Desktop camera is expressed in world space; clear the XR rig transform.
+  xrRig.position.set(0,0,0);
   cam.position.set(clamp(c.x-sy*4.5,-14.7,14.7),Math.max(.4,c.y+1.2+pl.lp*2.5),clamp(c.z-cy*4.5,-13.7,15.7));cam.lookAt(c.x,c.y+.3,c.z)}
  if(renderer.xr.isPresenting){
-  // Keep the XR camera base and controller rig aligned with the physics body.
-  cam.position.set(pl.x,0,pl.z);cam.rotation.set(0,0,0);cam.up.set(0,1,0);
+  // One shared transform for headset, hands, and avatar. Never offset the base
+  // camera separately from the controllers: that was the camera/avatar split.
   xrRig.position.set(pl.x,0,pl.z);
+  cam.position.set(0,0,0);cam.rotation.set(0,0,0);cam.up.set(0,1,0);
+  xrRig.updateMatrixWorld(true);
   const xrcam=renderer.xr.getCamera(cam),forward=xrcam.getWorldDirection(new T.Vector3());
   pl.yaw=Math.atan2(-forward.x,-forward.z);
  }
