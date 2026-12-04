@@ -428,7 +428,7 @@ const fr=new T.Mesh(rbox(7.4,4,.12,.04),new T.MeshStandardMaterial({color:0x3a3f
 mirrorG.add(mp,fr);scene.add(mirrorG);
 
 // ФИЗИЧЕСКИЙ КОМПЬЮТЕР В МИРЕ: стол, монитор, клавиатура и интерактивный экран.
-const pcRoot=new T.Group(); pcRoot.position.set(0,0,2.0); scene.add(pcRoot);
+const pcRoot=new T.Group(); pcRoot.position.set(0,0,3.8); pcRoot.scale.setScalar(.55); scene.add(pcRoot);
 const pcMat=(c,r=.7)=>new T.MeshStandardMaterial({color:c,roughness:r,metalness:.08});
 const pcBody=pcMat(0x252a32),pcTrim=pcMat(0x66717e),pcKey=pcMat(0xb9c2ca),pcAccent=pcMat(0x44d6e8);
 // Стол и корпус монитора имеют коллайдеры SURF и отрисованы вместе с геометрией мира.
@@ -458,7 +458,7 @@ function pcActionAt(u,v){const x=u*768,y=(1-v)*480;
  if(pcState.tab===2){if(y>185&&y<245){spawnDummy();pcState.log='DUMMY SPAWNED';drawPC();return true}if(y>245&&y<310){SURF.forEach(s=>{s.fr=.7;s.bo=.1;s.pu=1});pcState.log='PHYSICS RESET';drawPC();return true}}
  return false;
 }
-function pcPointer(origin,dir,pressed){if(!pressed)return;const planeZ=-.405+pcRoot.position.z; if(Math.abs(dir.z)<1e-5)return;const t=(planeZ-origin.z)/dir.z;if(t<0||t>12)return;const hx=origin.x+dir.x*t,hy=origin.y+dir.y*t;const localX=hx-pcRoot.position.x,localY=hy-pcRoot.position.y;const u=localX/1.78+.5,v=.5-localY/1.06;if(u>=0&&u<=1&&v>=0&&v<=1)pcActionAt(u,v)}
+function pcPointer(origin,dir,pressed){if(!pressed)return;const lo=pcRoot.worldToLocal(origin.clone()),ld=pcRoot.worldToLocal(origin.clone().add(dir.clone())).sub(lo);if(Math.abs(ld.z)<1e-5)return;const t=(-.405-lo.z)/ld.z;if(t<0||t>20)return;const hx=lo.x+ld.x*t,hy=lo.y+ld.y*t;const u=hx/1.78+.5,v=.5-hy/1.06;if(u>=0&&u<=1&&v>=0&&v<=1)pcActionAt(u,v)}
 function pcKeyPress(key){pcState.lastKey=key;pcState.log='KEY '+key;if(key==='1'||key==='2'||key==='3'){pcState.option=+key;const m=MATS[['Бетон','Лёд','Резина'][+key-1]];SURF.forEach(s=>{s.fr=m.fr;s.bo=m.bo;s.pu=m.pu;s.mesh.material.color.setHex(m.c)})}drawPC()}
 pcKeyMeshes.concat([spaceKey]).forEach(mesh=>mesh.userData.pcKey=mesh.userData.pcKey||'SPACE');drawPC();
 
@@ -558,7 +558,14 @@ for(let i=0;i<2;i++){
  const line=new T.Line(geo,laserMat);c.add(line);xrRig.add(c);xrRig.add(g);
  xrControllers.push(c);xrRays.push(line);
 }
-let xrPrev=[false,false],xrPunchCooldown=0;
+// Small wrist-mounted admin panel: X on the left Touch controller toggles it.
+const wristCanvas=document.createElement('canvas');wristCanvas.width=512;wristCanvas.height=320;
+const wristCtx=wristCanvas.getContext('2d'),wristTex=new T.CanvasTexture(wristCanvas);wristTex.colorSpace=T.SRGBColorSpace;
+const wristPanel=new T.Mesh(new T.PlaneGeometry(.34,.21),new T.MeshBasicMaterial({map:wristTex,side:T.DoubleSide,transparent:true}));
+wristPanel.position.set(0,.015,-.22);wristPanel.visible=false;xrControllers[0].add(wristPanel);
+function drawWrist(){const c=wristCtx;c.fillStyle='#101923';c.fillRect(0,0,512,320);c.fillStyle='#65e8f4';c.font='bold 34px monospace';c.fillText('MONKEY ADMIN',22,48);c.fillStyle='#d9f4f7';c.font='25px monospace';c.fillText('X  CLOSE PANEL',22,92);c.fillStyle='#244b5a';c.fillRect(18,118,476,70);c.fillRect(18,208,476,70);c.fillStyle='#ffffff';c.fillText('TRIGGER: SPAWN DUMMY',32,162);c.fillText('TRIGGER: CLEAR DUMMIES',32,252);wristTex.needsUpdate=true;}
+drawWrist();
+let xrPrev=[false,false],xrXPrev=false,xrPunchCooldown=0;
 function xrInput(dt){
  if(!renderer.xr.isPresenting)return;
  const session=renderer.xr.getSession();if(!session)return;
@@ -568,14 +575,18 @@ function xrInput(dt){
   const x=axes.length>=4?axes[2]:axes[0]||0,z=axes.length>=4?axes[3]:axes[1]||0;
   const pressed=!!(buttons[0]&&buttons[0].pressed);
   const grip=!!(buttons[1]&&buttons[1].pressed);
+  // Quest Touch left primary button is X (standard WebXR button index 4).
+  if(hand===0){const xPressed=!!(buttons[4]&&buttons[4].pressed);if(xPressed&&!xrXPrev){wristPanel.visible=!wristPanel.visible;pcState.tab=2;drawPC();}xrXPrev=xPressed;}
   const ctrl=xrControllers[hand],origin=new T.Vector3(),dir=new T.Vector3(0,0,-1);
   ctrl.getWorldPosition(origin);dir.applyQuaternion(ctrl.getWorldQuaternion(new T.Quaternion())).normalize();
   const o=new V3(origin.x,origin.y,origin.z),d=new V3(dir.x,dir.y,dir.z);
   const ray=castRay(o,d,12,player);
-  if(pressed&&!xrPrev[hand]){pcPointer(origin,dir,true);const keyRay=new T.Raycaster(origin,dir,0,2);const keyHits=keyRay.intersectObjects(pcKeyMeshes,false);if(keyHits.length)pcKeyPress(keyHits[0].object.userData.pcKey);}
+  if(pressed&&!xrPrev[hand]){pcPointer(origin,dir,true);const keyRay=new T.Raycaster(origin,dir,0,2);const wristHit=hand===0&&wristPanel.visible?keyRay.intersectObject(wristPanel,false)[0]:null;if(wristHit){const v=wristHit.uv.y;if(v>.40&&v<.64)spawnDummy();else if(v>.08&&v<.36)DUMMIES.filter(d=>d!==player).forEach(removeDummy);}const keyHits=keyRay.intersectObjects(pcKeyMeshes,false);if(keyHits.length)pcKeyPress(keyHits[0].object.userData.pcKey);}
   xrRays[hand].visible=true;
-  const end=ray?new T.Vector3(ray.p.x,ray.p.y,ray.p.z):origin.clone().add(dir.multiplyScalar(12));
-  xrRays[hand].geometry.setFromPoints([origin,end]);
+  const end=ray?new T.Vector3(ray.p.x,ray.p.y,ray.p.z):origin.clone().add(dir.clone().multiplyScalar(12));
+  // The laser is a child of the controller, so its vertices must be controller-local.
+  const localEnd=ctrl.worldToLocal(end.clone());
+  xrRays[hand].geometry.setFromPoints([new T.Vector3(0,0,0),localEnd]);
   if(grip&&!xrPrev[hand]&&ray&&ray.kind==='part'&&CFG.gripOn){
    const q=ray.dm.P[ray.pi];if(q.p.dist(player.P[hand?I.shR:I.shL].p)<REACH+1.5)latch(player,hand,ray);
   }
@@ -590,10 +601,12 @@ function xrInput(dt){
    const localPos=new T.Vector3().setFromMatrixPosition(ctrl.matrix);
    const prevLocal=handState.vrPrevLocal;
    const deltaLocal=prevLocal?new V3(localPos.x-prevLocal.x,localPos.y-prevLocal.y,localPos.z-prevLocal.z):new V3();
-   const contact=SURF.some(sf=>
-    tracked.x>=sf.mn.x-.16&&tracked.x<=sf.mx.x+.16&&
-    tracked.y>=sf.mn.y-.16&&tracked.y<=sf.mx.y+.16&&
-    tracked.z>=sf.mn.z-.16&&tracked.z<=sf.mx.z+.16);
+   // Treat the palm as a small sphere, not a point: a floor/wall push can
+   // register before the controller is buried exactly inside the collider.
+   const contact=SURF.some(sf=>{
+    const qx=clamp(tracked.x,sf.mn.x,sf.mx.x),qy=clamp(tracked.y,sf.mn.y,sf.mx.y),qz=clamp(tracked.z,sf.mn.z,sf.mx.z);
+    return Math.hypot(tracked.x-qx,tracked.y-qy,tracked.z-qz)<.38;
+   });
    if(handState.vrAnchored&&contact&&prevLocal){
     player.x-=deltaLocal.x;player.y-=deltaLocal.y;player.z-=deltaLocal.z;
     player.vx=-deltaLocal.x/Math.max(dt,.001);
@@ -766,7 +779,8 @@ function loop(now){const dt=Math.min(.05,(now-last)/1000);last=now;const ds=dt*C
   cam.position.set(0,0,0);cam.rotation.set(0,0,0);cam.up.set(0,1,0);
   xrRig.updateMatrixWorld(true);
   const xrcam=renderer.xr.getCamera(cam),forward=xrcam.getWorldDirection(new T.Vector3());
-  pl.yaw=Math.atan2(-forward.x,-forward.z);
+  // Three.js camera looks along -Z; frameVec(PI) is also -Z.
+  pl.yaw=Math.atan2(forward.x,forward.z);
  }
  for(const d of DUMMIES)renderDummy(d,d===pl&&first);renderFx();
  // зеркало
