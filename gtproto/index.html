@@ -22,6 +22,7 @@
   #msg { color:#d0a46c; min-height:1.4em; font-size:13px; }
   .keys { font-size:13px; color:var(--dim); border-top:1px solid var(--line); padding-top:12px; margin-top:6px; }
   #hudMap { position:fixed; left:12px; top:10px; color:#fff; opacity:.8; font-size:13px; text-shadow:0 1px 2px #000; pointer-events:none; }
+  #gameVersion { position:fixed; right:12px; bottom:10px; z-index:4; color:var(--dim); opacity:.85; font-size:11px; letter-spacing:.04em; text-shadow:0 1px 2px #000; pointer-events:none; }
 </style>
 </head>
 <body>
@@ -41,6 +42,7 @@
     </div>
   </div>
 </div>
-<script type="module" src="js/game.js"></script>
+<div id="gameVersion">APE RUN v0.2.0 · f329310b</div>
+<script type="module" src="js/game.js?v=f329310b"></script>
 </body>
 </html>
