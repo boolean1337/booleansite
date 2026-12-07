@@ -430,15 +430,14 @@ class TissueStrand {
       this.nodes[i].y -= Math.sin(t * Math.PI) * 0.035;
       this.previous[i].copy(this.nodes[i]);
     }
-    this.geometry = new THREE.BufferGeometry();
-    this.positions = new Float32Array(27);
-    this.positionAttribute = new THREE.BufferAttribute(this.positions, 3);
-    this.positionAttribute.setUsage(THREE.DynamicDrawUsage);
-    this.geometry.setAttribute('position', this.positionAttribute);
-    this.geometry.setDrawRange(0, 9);
-    this.material = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false });
-    this.line = new THREE.Line(this.geometry, this.material);
+    this.material = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false });
+    this.line = new THREE.InstancedMesh(tissueSegmentGeometry, this.material, 8);
     this.line.frustumCulled = false;
+    this.segmentMatrix = new THREE.Matrix4();
+    this.segmentRotation = new THREE.Quaternion();
+    this.segmentScale = new THREE.Vector3(1, 1, 1);
+    this.segmentMiddle = new THREE.Vector3();
+    this.segmentDirection = new THREE.Vector3();
     dynRoot.add(this.line);
   }
 
@@ -503,29 +502,37 @@ class TissueStrand {
         this.nodes[i].set(p[0], p[1], p[2]);
         this.previous[i].lerp(this.nodes[i], 0.65);
       }
-      const j = i * 3;
-      this.positions[j] = this.nodes[i].x;
-      this.positions[j + 1] = this.nodes[i].y;
-      this.positions[j + 2] = this.nodes[i].z;
     }
     if (!this.snapped) {
-      this.positions[0] = from.x; this.positions[1] = from.y; this.positions[2] = from.z;
-      this.positions[24] = to.x; this.positions[25] = to.y; this.positions[26] = to.z;
+      this.nodes[0].copy(from);
+      this.nodes[8].copy(to);
     } else {
       this.snapAge += dt;
       this.material.opacity = Math.max(0, 1 - this.snapAge / 1.2);
       if (this.snapAge > 1.2) this.done = true;
     }
-    this.positionAttribute.needsUpdate = true;
+    for (let i = 0; i < 8; i++) {
+      const start = this.nodes[i], end = this.nodes[i + 1];
+      this.segmentDirection.subVectors(end, start);
+      const length = this.segmentDirection.length();
+      this.segmentMiddle.copy(start).add(end).multiplyScalar(0.5);
+      this.segmentRotation.setFromUnitVectors(_up, this.segmentDirection.divideScalar(length || 1));
+      this.segmentScale.set(1, length, 1);
+      this.segmentMatrix.compose(this.segmentMiddle, this.segmentRotation, this.segmentScale);
+      this.line.setMatrixAt(i, this.segmentMatrix);
+    }
+    this.line.instanceMatrix.needsUpdate = true;
     if (this.age > 6) this.done = true;
   }
 
   dispose() {
     dynRoot.remove(this.line);
-    this.geometry.dispose();
     this.material.dispose();
   }
 }
+
+const _up = new THREE.Vector3(0, 1, 0);
+const tissueSegmentGeometry = new THREE.CylinderGeometry(0.004, 0.004, 1, 5, 1);
 
 const tearEffects = [];
 
