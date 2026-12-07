@@ -90,7 +90,7 @@ loader.parse(bytes.buffer, '', gltf => {
   avatar.updateMatrixWorld(true);
   const bounds = new THREE.Box3().setFromObject(avatar);
   const size = bounds.getSize(new THREE.Vector3());
-  const scale = 1.05 / Math.max(size.y, 0.01);
+  const scale = 1.6 / Math.max(size.y, 0.01);
   avatar.scale.setScalar(scale);
   avatar.position.set(0, -bounds.max.y * scale - 0.1, 0);
   avatarRoot.add(avatar);
@@ -116,6 +116,10 @@ loader.parse(bytes.buffer, '', gltf => {
 }, error => { console.error(error); });
 
 let verticalVelocity = 0;
+let virtualPlayerHeight = 0;
+let xrHeadBaseY = 1.6;
+let xrHeadCalibrated = false;
+const virtualEyeHeight = 1.6;
 const gravity = -9.8;
 const handRadius = 0.11;
 const pressGain = 1.05;
@@ -275,16 +279,29 @@ function isHandPressed(point) {
 }
 
 function updatePlayer(dt) {
+  const trackedHeadY = renderer.xr.isPresenting && currentXRFrame
+    ? currentXRFrame.getViewerPose(renderer.xr.getReferenceSpace())?.transform.position.y
+    : null;
+  if (renderer.xr.isPresenting) {
+    if (Number.isFinite(trackedHeadY) && !xrHeadCalibrated) {
+      xrHeadBaseY = trackedHeadY;
+      xrHeadCalibrated = true;
+    }
+    rig.position.y = virtualPlayerHeight + virtualEyeHeight - (Number.isFinite(trackedHeadY) ? trackedHeadY : xrHeadBaseY);
+  } else {
+    rig.position.y = virtualPlayerHeight;
+  }
   verticalVelocity += gravity * dt;
-  rig.position.y += verticalVelocity * dt;
-  if (rig.position.y < 0) {
-    rig.position.y = 0;
+  virtualPlayerHeight += verticalVelocity * dt;
+  if (virtualPlayerHeight < 0) {
+    virtualPlayerHeight = 0;
     verticalVelocity = Math.max(0, verticalVelocity);
   }
   push.set(0, 0, 0);
   for (const hand of handObjects) {
     hand.controller.getWorldPosition(worldPosition);
     localHand.copy(worldPosition).sub(rig.position);
+    if (renderer.xr.isPresenting && Number.isFinite(trackedHeadY) && xrHeadCalibrated) localHand.y -= trackedHeadY - xrHeadBaseY;
     const pressed = hand.tracked && isHandPressed(worldPosition);
     if (pressed && hand.previous.lengthSq() > 0) {
       previousLocalHand.copy(hand.previous);
@@ -294,11 +311,15 @@ function updatePlayer(dt) {
   }
   if (push.lengthSq() > 0) {
     push.multiplyScalar(pressGain / Math.max(dt, 0.001));
-    rig.position.addScaledVector(push, dt);
+    rig.position.x += push.x * dt;
+    rig.position.z += push.z * dt;
+    virtualPlayerHeight += push.y * dt;
     verticalVelocity += push.y * dt;
   }
   rig.position.x = THREE.MathUtils.clamp(rig.position.x, -10.5, 10.5);
   rig.position.z = THREE.MathUtils.clamp(rig.position.z, -10.5, 10.5);
+  if (renderer.xr.isPresenting) rig.position.y = virtualPlayerHeight + virtualEyeHeight - (Number.isFinite(trackedHeadY) ? trackedHeadY : xrHeadBaseY);
+  else rig.position.y = virtualPlayerHeight;
   if (avatar) {
     const head = renderer.xr.isPresenting ? renderer.xr.getCamera(camera) : camera;
     head.getWorldPosition(worldPosition);
@@ -336,11 +357,14 @@ renderer.setAnimationLoop((time, frame) => {
       hand.inputSource = source || null;
       hand.tracked = !!source;
       hand.controller.visible = !!source;
-      if (!source?.hand) continue;
-      const pose = frame.getJointPose(source.hand.get('wrist'), referenceSpace);
-      if (!pose) continue;
-      hand.controller.position.set(pose.transform.position.x, pose.transform.position.y, pose.transform.position.z);
-      hand.controller.quaternion.set(pose.transform.orientation.x, pose.transform.orientation.y, pose.transform.orientation.z, pose.transform.orientation.w);
+      if (source?.hand) {
+        const pose = frame.getJointPose(source.hand.get('wrist'), referenceSpace);
+        if (pose) {
+          hand.controller.position.set(pose.transform.position.x, pose.transform.position.y, pose.transform.position.z);
+          hand.controller.quaternion.set(pose.transform.orientation.x, pose.transform.orientation.y, pose.transform.orientation.z, pose.transform.orientation.w);
+        }
+      }
+      if (xrHeadCalibrated) hand.controller.position.y += xrHeadBaseY - virtualEyeHeight;
     }
   }
   updatePlayer(Math.max(dt, 0.001));
@@ -363,6 +387,10 @@ renderer.setAnimationLoop((time, frame) => {
 renderer.xr.addEventListener('sessionstart', () => {
   document.getElementById('panel').style.display = 'none';
   rig.position.set(0, 0, 0);
+  virtualPlayerHeight = 0;
+  verticalVelocity = 0;
+  xrHeadBaseY = virtualEyeHeight;
+  xrHeadCalibrated = false;
   camera.position.set(0, 0, 0);
   camera.quaternion.identity();
   camera.updateMatrixWorld(true);
