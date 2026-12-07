@@ -318,7 +318,9 @@ function updatePlayer(dt) {
   }
 }
 
+let xrLoopErrorLogged = false;
 renderer.setAnimationLoop((time, frame) => {
+  try {
   currentXRFrame = frame || null;
   const now = performance.now();
   const dt = Math.min((now - lastTime) / 1000, 0.04);
@@ -342,7 +344,20 @@ renderer.setAnimationLoop((time, frame) => {
     }
   }
   updatePlayer(Math.max(dt, 0.001));
-  renderer.render(scene, camera);
+  } catch (error) {
+    if (!xrLoopErrorLogged) {
+      console.error('XR frame update failed', error);
+      xrLoopErrorLogged = true;
+    }
+  }
+  try {
+    renderer.render(scene, camera);
+  } catch (error) {
+    if (!xrLoopErrorLogged) {
+      console.error('XR render failed', error);
+      xrLoopErrorLogged = true;
+    }
+  }
 });
 
 renderer.xr.addEventListener('sessionstart', () => {
