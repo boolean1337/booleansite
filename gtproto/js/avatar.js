@@ -227,9 +227,9 @@ export class Avatar {
   get hands() { return this.arms.map((a) => a.hand); }
 
   // head: {pos, quat}; hands: [{pos, quat, curl:[thumb,index,middle]}, ...] (0 - левая)
-  setPose(head, hands, dt = 0.016, bodyAnchor = head.pos) {
+  setPose(head, hands, dt = 0.016, bodyAnchor = head.pos, torsoQuaternion = head.quat) {
     const THREE = this.THREE;
-    const e = this._e.setFromQuaternion(head.quat, 'YXZ');
+    const e = this._e.setFromQuaternion(torsoQuaternion, 'YXZ');
     const yaw = e.y, pitch = e.x, roll = e.z;
     this.bodyYaw = yaw;
     const by = yaw;
@@ -246,7 +246,7 @@ export class Avatar {
     const lean = THREE.MathUtils.clamp(-pitch, -1.2, 1.2) * 0.9;
     const side = THREE.MathUtils.clamp(roll, -0.9, 0.9) * 0.8;
 
-    const neck = this.neck.copy(bodyAnchor).add(this._neckOffset.set(0, -0.165, 0).applyQuaternion(head.quat));
+    const neck = this.neck.copy(bodyAnchor).add(this._neckOffset.set(0, -0.165, 0).applyQuaternion(torsoQuaternion));
     const headBottom = this._headBottom.set(0, -0.125, 0).applyQuaternion(head.quat).add(head.pos);
     const neckDir = this._neckDir.subVectors(headBottom, neck);
     const neckLength = neckDir.length();
