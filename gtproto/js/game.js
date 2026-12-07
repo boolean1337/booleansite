@@ -262,11 +262,16 @@ function physics(dt) {
   pushIndex = (pushIndex + 1) % CFG.PUSH_HISTORY;
 
   if (anyContact) {
-    if (!hadContact) V.set(0, 0, 0);
+    for (const H of hands) {
+      if (!H.contact) continue;
+      const into = V.dot(H.normal);
+      if (into < 0) V.addScaledVector(H.normal, -into);
+    }
     const gripped = hands.some((H) => H.contact && H.surface !== 'slippery');
     if (gripped && pushAverage.length() > CFG.PUSH_LIMIT) {
-      V.copy(pushAverage).multiplyScalar(CFG.LAUNCH_MULT);
-      if (hands.some((H) => H.contact && H.surface === 'bouncy')) V.multiplyScalar(1.25);
+      _v3.copy(pushAverage).multiplyScalar(CFG.LAUNCH_MULT);
+      if (hands.some((H) => H.contact && H.surface === 'bouncy')) _v3.multiplyScalar(1.25);
+      V.lerp(_v3, 0.85);
       if (V.length() > CFG.PUSH_MAX_SPEED) V.setLength(CFG.PUSH_MAX_SPEED);
     }
   } else {
@@ -354,7 +359,7 @@ function applySpawn() {
   P.set(s.pos[0] - hl.x, s.pos[1] + 1.1 - hl.y, s.pos[2] - hl.z);
   V.set(0, 0, 0);
   if (!inXR) { mouse.yaw = (s.rot[1] || 0) * Math.PI / 180; mouse.pitch = 0; }
-  hands.forEach((H) => { H.last = null; H.hasPrev = false; });
+  hands.forEach((H) => { H.last = null; H.hasPrev = false; H.contact = false; });
   pushHistory.forEach((v) => v.set(0, 0, 0));
   pushAverage.set(0, 0, 0);
   pushIndex = 0;
@@ -365,6 +370,20 @@ function applySpawn() {
 /* Манекены и оторванные части                                         */
 /* ================================================================== */
 const DUMMY_COLORS = { fur: '#a2907c', skin: '#c99c90' };
+const spineBoneGeometry = new THREE.CylinderGeometry(0.016, 0.016, 1, 6, 1);
+const spineBoneMaterial = new THREE.MeshBasicMaterial({ color: 0x9a8b7b });
+const ragdollAxis = new THREE.Vector3(0, 1, 0);
+
+function constrainArmJoint(point, anchor, minLength, maxLength) {
+  const dx = point.x - anchor.x, dy = point.y - anchor.y, dz = point.z - anchor.z;
+  const distance = Math.hypot(dx, dy, dz);
+  if (distance < 1e-6) {
+    point.set(anchor.x, anchor.y + minLength, anchor.z);
+    return;
+  }
+  const length = distance < minLength ? minLength : distance > maxLength ? maxLength : distance;
+  if (length !== distance) point.set(anchor.x + dx * length / distance, anchor.y + dy * length / distance, anchor.z + dz * length / distance);
+}
 const bloodDrops = [];
 const bloodCapacity = 128;
 const bloodCloud = new THREE.InstancedMesh(
@@ -609,6 +628,19 @@ class Dummy {
     this.bodyTurn = new THREE.Quaternion();
     this.angularVelocity = new THREE.Vector3();
     this.ragdoll = false;
+    this.wasRagdoll = false;
+    this.spineReady = false;
+    this.spineNodes = Array.from({ length: 10 }, () => new THREE.Vector3());
+    this.spinePrev = Array.from({ length: 10 }, () => new THREE.Vector3());
+    this.spineMesh = new THREE.InstancedMesh(spineBoneGeometry, spineBoneMaterial, 9);
+    this.spineMesh.count = 0;
+    this.spineMesh.frustumCulled = false;
+    this.spineMatrix = new THREE.Matrix4();
+    this.spineRotation = new THREE.Quaternion();
+    this.spineScale = new THREE.Vector3(1, 1, 1);
+    this.spineMiddle = new THREE.Vector3();
+    this.spineDirection = new THREE.Vector3();
+    dynRoot.add(this.spineMesh);
     this.hasHead = true;
     this.hasArm = [true, true];
     this.headOffset = new THREE.Vector3();
@@ -616,12 +648,90 @@ class Dummy {
     this.headHeld = false;
     this.headTearT = 0;
     this.grounded = false;
-    this.hs = [0, 1].map(() => ({ cur: pos.clone(), prev: pos.clone(), plant: pos.clone(), from: pos.clone(), t: 1, tearT: 0, held: false }));
+    this.hs = [0, 1].map(() => ({ cur: pos.clone(), prev: pos.clone(), plant: pos.clone(), from: pos.clone(), elbow: pos.clone(), elbowPrev: pos.clone(), t: 1, tearT: 0, held: false }));
     this.av.head.children[0].position.z = 0;
     this.init = false;
   }
-  dispose() { dynRoot.remove(this.av.root); disposeTree(this.av.root, true); }
+  dispose() { dynRoot.remove(this.av.root); dynRoot.remove(this.spineMesh); disposeTree(this.av.root, true); }
   headPosition(out = new THREE.Vector3()) { return out.copy(this.pos).add(this.headOffset); }
+
+  updateSpine(dt) {
+    if (!this.hasHead) { this.spineMesh.count = 0; return; }
+    const from = this.av.neck;
+    const to = new THREE.Vector3(0, -0.125, 0).applyQuaternion(this.bodyQ).add(this.headPosition(_v2));
+    const span = from.distanceTo(to);
+    if (!this.spineReady) {
+      for (let i = 0; i < 10; i++) {
+        const t = i / 9;
+        this.spineNodes[i].lerpVectors(from, to, t);
+        this.spinePrev[i].copy(this.spineNodes[i]);
+      }
+      this.spineReady = true;
+    }
+    if (span <= 0.09) {
+      for (let i = 0; i < 10; i++) {
+        const t = i / 9;
+        this.spineNodes[i].lerpVectors(from, to, t);
+        this.spinePrev[i].copy(this.spineNodes[i]);
+      }
+      this.spineMesh.count = 0;
+      return;
+    }
+    this.spineNodes[0].copy(from);
+    this.spineNodes[9].copy(to);
+    for (let i = 1; i < 9; i++) {
+      const p = this.spineNodes[i], old = this.spinePrev[i];
+      const damping = Math.exp(-1.7 * dt);
+      const vx = (p.x - old.x) * damping;
+      const vy = (p.y - old.y) * damping;
+      const vz = (p.z - old.z) * damping;
+      old.copy(p);
+      p.x += vx;
+      p.y += vy - CFG.GRAVITY * dt * dt * 0.45;
+      p.z += vz;
+    }
+    for (let pass = 0; pass < 6; pass++) {
+      this.spineNodes[0].copy(from);
+      this.spineNodes[9].copy(to);
+      for (let i = 0; i < 9; i++) {
+        const a = this.spineNodes[i], b = this.spineNodes[i + 1];
+        const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const distance = Math.hypot(dx, dy, dz) || 1e-5;
+        if (distance <= 0.075) continue;
+        const scale = (distance - 0.075) / distance;
+        if (i === 0) {
+          b.x -= dx * scale; b.y -= dy * scale; b.z -= dz * scale;
+        } else if (i === 8) {
+          a.x += dx * scale; a.y += dy * scale; a.z += dz * scale;
+        } else {
+          a.x += dx * scale * 0.5; a.y += dy * scale * 0.5; a.z += dz * scale * 0.5;
+          b.x -= dx * scale * 0.5; b.y -= dy * scale * 0.5; b.z -= dz * scale * 0.5;
+        }
+      }
+    }
+    for (let i = 1; i < 9; i++) {
+      const p = this.spineNodes[i];
+      const contact = [p.x, p.y, p.z];
+      if (world.resolveSphere(contact, 0.012, 1)) {
+        p.set(contact[0], contact[1], contact[2]);
+        this.spinePrev[i].lerp(p, 0.65);
+      }
+    }
+    this.spineNodes[0].copy(from);
+    this.spineNodes[9].copy(to);
+    this.spineMesh.count = 9;
+    for (let i = 0; i < 9; i++) {
+      const start = this.spineNodes[i], end = this.spineNodes[i + 1];
+      this.spineDirection.subVectors(end, start);
+      const length = this.spineDirection.length();
+      this.spineMiddle.copy(start).add(end).multiplyScalar(0.5);
+      this.spineRotation.setFromUnitVectors(ragdollAxis, this.spineDirection.divideScalar(length || 1));
+      this.spineScale.set(1, length, 1);
+      this.spineMatrix.compose(this.spineMiddle, this.spineRotation, this.spineScale);
+      this.spineMesh.setMatrixAt(i, this.spineMatrix);
+    }
+    this.spineMesh.instanceMatrix.needsUpdate = true;
+  }
 
   update(dt) {
     const v = this.vel;
@@ -744,9 +854,44 @@ class Dummy {
     });
     this.init = true;
     A.setPose({ pos: this.headPosition(_v2), quat: this.bodyQ }, handPoses, dt, this.pos, this.bodyQ);
+    A.neckLink.visible = false;
     A.setHeadVisible(this.hasHead);
     A.setArmVisible(0, this.hasArm[0]);
     A.setArmVisible(1, this.hasArm[1]);
+    if (this.ragdoll) {
+      const elbows = [];
+      for (let h = 0; h < 2; h++) {
+        const st = this.hs[h], arm = A.arms[h];
+        if (!this.hasArm[h]) { elbows.push(arm.elbowPos); continue; }
+        if (!this.wasRagdoll) {
+          st.elbow.copy(arm.elbowPos);
+          st.elbowPrev.copy(st.elbow);
+        } else {
+          const inertia = _v.copy(st.elbow).sub(st.elbowPrev).multiplyScalar(Math.exp(-2.2 * dt));
+          st.elbowPrev.copy(st.elbow);
+          st.elbow.add(inertia);
+          st.elbow.y -= CFG.GRAVITY * dt * dt;
+          for (let it = 0; it < 5; it++) {
+            constrainArmJoint(st.elbow, arm.shoulderPos, 0.14, 0.34);
+            constrainArmJoint(st.elbow, arm.wrist.position, 0.14, 0.34);
+            const contact = [st.elbow.x, st.elbow.y, st.elbow.z];
+            if (world.resolveSphere(contact, 0.04, 1)) {
+              st.elbow.set(contact[0], contact[1], contact[2]);
+              st.elbowPrev.lerp(st.elbow, 0.65);
+            }
+          }
+        }
+        elbows.push(st.elbow);
+      }
+      A.setElbows(elbows);
+    } else {
+      for (let h = 0; h < 2; h++) {
+        this.hs[h].elbow.copy(A.arms[h].elbowPos);
+        this.hs[h].elbowPrev.copy(this.hs[h].elbow);
+      }
+    }
+    this.wasRagdoll = this.ragdoll;
+    this.updateSpine(dt);
   }
 }
 
@@ -759,14 +904,22 @@ class Piece {
     this.vel = new THREE.Vector3();
     this.spin = new THREE.Vector3();
     this.held = -1;
+    this.holdOffset = new THREE.Vector3();
+    this.holdRotation = new THREE.Quaternion();
     this.r = kind === 'head' ? 0.13 : 0.1;
     dynRoot.add(this.mesh);
+  }
+  grabBy(hand) {
+    const H = hands[hand];
+    this.held = hand;
+    this.holdOffset.copy(this.pos).sub(H.world).applyQuaternion(H.quat.clone().invert());
+    this.holdRotation.copy(H.quat).invert().multiply(this.mesh.quaternion);
   }
   update(dt) {
     if (this.held >= 0) {
       const H = hands[this.held];
-      this.pos.copy(H.world);
-      this.mesh.quaternion.copy(H.quat);
+      this.pos.copy(this.holdOffset).applyQuaternion(H.quat).add(H.world);
+      this.mesh.quaternion.copy(H.quat).multiply(this.holdRotation);
       this.mesh.position.copy(this.pos);
       return;
     }
@@ -861,7 +1014,7 @@ function interactDummies(dt) {
       for (const p of pieces) if (p.held < 0) consider('piece', p, '', p.pos);
       if (best) {
         H.grab = best;
-        if (best.kind === 'piece') { best.ref.held = h; }
+        if (best.kind === 'piece') { best.ref.grabBy(h); }
         else {
           best.ref.ragdoll = true;
           if (best.part === 'head') { best.ref.headHeld = true; best.ref.headPrev.copy(best.ref.headOffset); }
@@ -880,10 +1033,13 @@ function interactDummies(dt) {
       } else if (g.kind === 'dummy') {
         const d = g.ref;
         if (g.part === 'head') {
-          const target = _v3.copy(H.world).add(g.offset);
-          d.headOffset.lerp(target.sub(d.pos), Math.min(1, dt * 40));
+          const target = _v3.copy(H.world).add(g.offset).sub(d.pos);
+          const pull = _v.copy(target).sub(d.headOffset);
+          const pullLength = pull.length();
+          const pullSpeed = 3.5 + Math.min(5, pullLength * 5);
+          if (pullLength > 1e-5) d.headOffset.addScaledVector(pull, Math.min(1, pullSpeed * dt / pullLength));
           d.headPrev.copy(d.headOffset);
-          d.vel.addScaledVector(d.headOffset, 6 * dt);
+          d.vel.addScaledVector(d.headOffset, 3.6 * dt);
           const lever = new THREE.Vector3(0, -0.3, 0).applyQuaternion(d.bodyQ);
           d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, d.headOffset).multiplyScalar(2 * dt));
           const stretch = d.headOffset.length();
@@ -893,7 +1049,7 @@ function interactDummies(dt) {
             d.hasHead = false;
             d.headHeld = false;
             const pc = new Piece('head', 0, headPos, H.quat);
-            pc.held = h; pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
+            pc.grabBy(h); pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
             createTearEffects(d, pc, 'head');
             playSound('pop', 0.3); haptic(h, 0.9, 80);
           }
@@ -907,17 +1063,28 @@ function interactDummies(dt) {
         } else if (g.part.startsWith('arm')) {
           const a = +g.part[3];
           const st = d.hs[a];
-          st.cur.copy(H.world).add(g.offset); st.plant.copy(st.cur); st.prev.copy(st.cur); st.t = 1;
+          const target = _v3.copy(H.world).add(g.offset);
+          const previous = st.cur.clone();
+          const delta = _v.copy(target).sub(st.cur);
+          const distance = delta.length();
+          const pullSpeed = 4.7 + Math.min(5, Math.max(0, distance - 0.4) * 7);
+          if (distance > 1e-5) st.cur.addScaledVector(delta, Math.min(1, pullSpeed * dt / distance));
+          st.plant.copy(st.cur); st.prev.copy(previous); st.t = 1;
           const shoulder = d.av.arms[a].shoulderPos;
-          const delta = _v3.copy(st.cur).sub(shoulder);
-          const dist = delta.length();
-          d.vel.addScaledVector(delta.setY(0), 8 * dt);
+          const stretchVector = _v3.copy(st.cur).sub(shoulder);
+          const dist = stretchVector.length();
+          d.vel.addScaledVector(_v.copy(stretchVector).setY(0), 8 * dt);
+          const lever = _v.copy(st.cur).sub(d.pos);
+          d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, stretchVector).multiplyScalar(dt * 1.8));
           st.tearT = dist > 0.88 ? st.tearT + dt : Math.max(0, st.tearT - dt * 3);
           if (st.tearT > 0.1 && d.hasArm[a]) {
-            const tearAt = st.cur.clone();
+            const direction = stretchVector.clone().normalize();
+            const tearAt = shoulder.clone().addScaledVector(direction, 0.15);
+            const armQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
             d.hasArm[a] = false; st.held = false;
-            const pc = new Piece('arm', a, tearAt, H.quat);
-            pc.held = h; pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
+            const pc = new Piece('arm', a, tearAt, armQuat);
+            pc.vel.copy(d.vel).addScaledVector(H.vel, 0.25);
+            pc.grabBy(h); pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
             createTearEffects(d, pc, 'arm', a);
             playSound('pop', 0.3); haptic(h, 0.9, 80);
           }
