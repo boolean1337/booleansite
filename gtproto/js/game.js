@@ -276,6 +276,11 @@ function physics(dt) {
     }
   } else {
     if (hadContact && V.length() < 0.08) V.set(0, 0, 0);
+    if (hadContact && pushAverage.length() > CFG.PUSH_LIMIT) {
+      _v3.copy(pushAverage).multiplyScalar(CFG.LAUNCH_MULT);
+      V.lerp(_v3, 0.45);
+      if (V.length() > CFG.PUSH_MAX_SPEED) V.setLength(CFG.PUSH_MAX_SPEED);
+    }
     V.y -= CFG.GRAVITY * dt;
     V.multiplyScalar(1 - Math.min(1, CFG.DRAG * dt));
     if (V.length() > CFG.MAX_SPEED) V.setLength(CFG.MAX_SPEED);
