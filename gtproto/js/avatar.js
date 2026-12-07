@@ -226,6 +226,25 @@ export class Avatar {
   tipWorld(h, finger, out) { return this.arms[h].hand.tips[finger].getWorldPosition(out); }
   get hands() { return this.arms.map((a) => a.hand); }
 
+  setElbows(points) {
+    const THREE = this.THREE;
+    for (let h = 0; h < 2; h++) {
+      const A = this.arms[h], elbow = points[h], shoulder = A.shoulderPos, wrist = A.wrist.position;
+      const place = (holder, from, to) => {
+        const direction = new THREE.Vector3().subVectors(to, from);
+        const length = direction.length();
+        holder.position.copy(from);
+        holder.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.divideScalar(length || 1));
+        holder.scale.set(1, length, 1);
+      };
+      place(A.upper, shoulder, elbow);
+      place(A.fore, elbow, wrist);
+      A.elbow.position.copy(elbow);
+      A.elbowPos.copy(elbow);
+    }
+    this.root.updateMatrixWorld(true);
+  }
+
   // head: {pos, quat}; hands: [{pos, quat, curl:[thumb,index,middle]}, ...] (0 - левая)
   setPose(head, hands, dt = 0.016, bodyAnchor = head.pos, torsoQuaternion = head.quat) {
     const THREE = this.THREE;
