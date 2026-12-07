@@ -78,6 +78,10 @@ const avatarRoot = new THREE.Group();
 scene.add(avatarRoot);
 let avatar = null;
 let avatarBones = null;
+let avatarHeadBone = null;
+let avatarHeadScale = new THREE.Vector3(1, 1, 1);
+let avatarHeadOffset = new THREE.Vector3();
+let avatarFloorOffset = 1.15;
 const loader = new GLTFLoader();
 const bytes = Uint8Array.from(atob(MODEL_DATA), ch => ch.charCodeAt(0));
 loader.parse(bytes.buffer, '', gltf => {
@@ -102,6 +106,12 @@ loader.parse(bytes.buffer, '', gltf => {
     right: makeArmBones('R', boneByName, skeletonBones)
   };
   avatarRoot.updateMatrixWorld(true);
+  avatarHeadBone = boneByName.get('Head_03') || skeletonBones[3] || null;
+  if (avatarHeadBone) {
+    avatarHeadOffset.copy(avatarRoot.worldToLocal(avatarHeadBone.getWorldPosition(new THREE.Vector3())));
+    avatarHeadScale.copy(avatarHeadBone.scale);
+  }
+  avatarFloorOffset = size.y * scale + 0.1;
   for (const side of ['left', 'right']) if (avatarBones[side].upper && avatarBones[side].lower && avatarBones[side].wrist) captureArmRest(avatarBones[side]);
 }, error => { console.error(error); });
 
@@ -292,10 +302,18 @@ function updatePlayer(dt) {
   if (avatar) {
     const head = renderer.xr.isPresenting ? renderer.xr.getCamera(camera) : camera;
     head.getWorldPosition(worldPosition);
-    avatarRoot.position.copy(worldPosition);
-    const pitch = THREE.MathUtils.clamp(head.rotation.x, -0.7, 0.7);
-    avatar.rotation.x = pitch * 0.38;
-    avatarRoot.rotation.y = head.rotation.y;
+    if (renderer.xr.isPresenting) {
+      avatarRoot.rotation.set(0, head.rotation.y, 0);
+      avatarRoot.position.copy(worldPosition).addScaledVector(avatarHeadOffset.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), head.rotation.y), -1);
+      if (avatarHeadBone) avatarHeadBone.scale.set(0, 0, 0);
+      const pitch = THREE.MathUtils.clamp(head.rotation.x, -0.7, 0.7);
+      avatar.rotation.x = pitch * 0.38;
+    } else {
+      avatarRoot.position.set(0, avatarFloorOffset, 0);
+      avatarRoot.rotation.set(0, 0, 0);
+      if (avatarHeadBone) avatarHeadBone.scale.copy(avatarHeadScale);
+      avatar.rotation.x = 0;
+    }
     updateAvatarPose();
   }
 }
