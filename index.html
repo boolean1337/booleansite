@@ -69,12 +69,15 @@ for (let i = 0; i < 2; i++) {
   scene.add(controller);
   const grip = renderer.xr.getControllerGrip(i);
   scene.add(grip);
-  handObjects.push({ controller, grip, previous: new THREE.Vector3(), tracked: false });
+  handObjects.push({ controller, grip, previous: new THREE.Vector3(), tracked: false, inputSource: null, bones: null, fingerCurls: { index: 0, middle: 0, thumb: 0, secondary: 0 } });
+  controller.addEventListener('connected', event => { handObjects[i].inputSource = event.data; });
+  controller.addEventListener('disconnected', () => { handObjects[i].inputSource = null; });
 }
 
 const avatarRoot = new THREE.Group();
 scene.add(avatarRoot);
 let avatar = null;
+let avatarBones = null;
 const loader = new GLTFLoader();
 const bytes = Uint8Array.from(atob(MODEL_DATA), ch => ch.charCodeAt(0));
 loader.parse(bytes.buffer, '', gltf => {
@@ -87,6 +90,14 @@ loader.parse(bytes.buffer, '', gltf => {
   avatar.scale.setScalar(scale);
   avatar.position.set(0, -bounds.max.y * scale - 0.1, 0);
   avatarRoot.add(avatar);
+  const boneByName = new Map();
+  avatar.traverse(node => { if (node.isBone) boneByName.set(node.name, node); });
+  avatarBones = {
+    left: makeArmBones('L', boneByName),
+    right: makeArmBones('R', boneByName)
+  };
+  avatarRoot.updateMatrixWorld(true);
+  for (const side of ['left', 'right']) captureArmRest(avatarBones[side]);
 }, error => { console.error(error); });
 
 let verticalVelocity = 0;
@@ -98,13 +109,143 @@ const localHand = new THREE.Vector3();
 const previousLocalHand = new THREE.Vector3();
 const push = new THREE.Vector3();
 const clock = new THREE.Clock();
+const qDelta = new THREE.Quaternion();
+const qWorld = new THREE.Quaternion();
+const qParent = new THREE.Quaternion();
+const qTarget = new THREE.Quaternion();
+const vStart = new THREE.Vector3();
+const vElbow = new THREE.Vector3();
+const vWrist = new THREE.Vector3();
+const vDirection = new THREE.Vector3();
+const vPole = new THREE.Vector3();
+const vRestElbow = new THREE.Vector3();
+const vWorld = new THREE.Vector3();
 let lastTime = performance.now();
+let currentXRFrame = null;
 
 function makeWall(x, y, z, sx, sy, sz) {
   const wall = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), wallMaterial);
   wall.position.set(x, y, z);
   scene.add(wall);
   return wall;
+}
+
+function makeArmBones(side, boneByName) {
+  const left = side === 'L';
+  const upper = boneByName.get(left ? 'UpperArm.L_07' : 'UpperArm.R_019');
+  const lower = boneByName.get(left ? 'LowerArm.L_08' : 'LowerArm.R_020');
+  const wrist = boneByName.get(left ? 'Hand.L_09' : 'Hand.R_021');
+  const fingerNames = left
+    ? { index: ['Pointer1.L_013', 'Pointer2.L_014', 'Pointer3.L_015'], middle: ['Ring1.L_010', 'Ring2.L_011', 'Ring3.L_012'], thumb: ['Thumb1.L_016', 'Thumb2.L_017'] }
+    : { index: ['Pointer1.R_024', 'Pointer2.R_025', 'Pointer3.R_026'], middle: ['Ring1.R_022', 'Ring2.R_00', 'Ring3.R_023'], thumb: ['Thumb1.R_027', 'Thumb2.R_028'] };
+  const fingers = {};
+  for (const [name, names] of Object.entries(fingerNames)) fingers[name] = names.map(boneName => boneByName.get(boneName)).filter(Boolean).map(bone => ({ bone, rest: bone.quaternion.clone() }));
+  return { upper, lower, wrist, fingers, upperLength: 0, lowerLength: 0, restPole: new THREE.Vector3(), handOffset: new THREE.Quaternion(), calibrated: false, left };
+}
+
+function captureArmRest(arm) {
+  const upper = arm.upper.getWorldPosition(new THREE.Vector3());
+  const elbow = arm.lower.getWorldPosition(new THREE.Vector3());
+  const wrist = arm.wrist.getWorldPosition(new THREE.Vector3());
+  avatarRoot.worldToLocal(upper);
+  avatarRoot.worldToLocal(elbow);
+  avatarRoot.worldToLocal(wrist);
+  arm.upperLength = upper.distanceTo(elbow);
+  arm.lowerLength = elbow.distanceTo(wrist);
+  arm.restPole.copy(elbow).sub(upper);
+  for (const segments of Object.values(arm.fingers)) for (const segment of segments) segment.rest.copy(segment.bone.quaternion);
+}
+
+function aimBoneAt(bone, child, target) {
+  const start = bone.getWorldPosition(new THREE.Vector3());
+  const end = child.getWorldPosition(new THREE.Vector3());
+  const from = end.sub(start).normalize();
+  const to = target.clone().sub(start).normalize();
+  if (from.lengthSq() === 0 || to.lengthSq() === 0) return;
+  const worldRotation = bone.getWorldQuaternion(new THREE.Quaternion());
+  qDelta.setFromUnitVectors(from, to);
+  worldRotation.premultiply(qDelta);
+  const parentRotation = bone.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
+  bone.quaternion.copy(parentRotation.multiply(worldRotation));
+  bone.updateWorldMatrix(false, true);
+}
+
+function bendFinger(segments, amount, maxAngle, left) {
+  const axis = new THREE.Vector3(left ? -1 : 1, 0, 0);
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    const flex = new THREE.Quaternion().setFromAxisAngle(axis, amount * maxAngle * (i === 0 ? 0.65 : 0.9));
+    segment.bone.quaternion.copy(segment.rest).multiply(flex);
+  }
+}
+
+function poseArm(arm, hand, source) {
+  if (!arm || !hand.tracked) return;
+  hand.controller.getWorldPosition(vWorld);
+  const wristLocal = avatarRoot.worldToLocal(vWorld.clone());
+  vStart.copy(arm.upper.getWorldPosition(new THREE.Vector3()));
+  avatarRoot.worldToLocal(vStart);
+  vDirection.copy(wristLocal).sub(vStart);
+  let distance = vDirection.length();
+  if (distance < 0.001) return;
+  const minReach = Math.abs(arm.upperLength - arm.lowerLength) + 0.001;
+  const maxReach = arm.upperLength + arm.lowerLength - 0.001;
+  distance = THREE.MathUtils.clamp(distance, minReach, maxReach);
+  vDirection.normalize();
+  vWrist.copy(vStart).addScaledVector(vDirection, distance);
+  const along = (arm.upperLength * arm.upperLength - arm.lowerLength * arm.lowerLength + distance * distance) / (2 * distance);
+  const height = Math.sqrt(Math.max(arm.upperLength * arm.upperLength - along * along, 0));
+  vPole.copy(arm.restPole).addScaledVector(vDirection, -arm.restPole.dot(vDirection));
+  if (vPole.lengthSq() < 0.000001) vPole.set(0, 0, arm.left ? -1 : 1);
+  vPole.normalize();
+  vElbow.copy(vStart).addScaledVector(vDirection, along).addScaledVector(vPole, height);
+  const elbowWorld = avatarRoot.localToWorld(vElbow.clone());
+  const wristWorld = avatarRoot.localToWorld(vWrist.clone());
+  aimBoneAt(arm.upper, arm.lower, elbowWorld);
+  aimBoneAt(arm.lower, arm.wrist, wristWorld);
+  hand.controller.getWorldQuaternion(qTarget);
+  if (!arm.calibrated) {
+    arm.handOffset.copy(qTarget).invert().multiply(arm.wrist.getWorldQuaternion(new THREE.Quaternion()));
+    arm.calibrated = true;
+  }
+  qTarget.multiply(arm.handOffset);
+  arm.wrist.quaternion.copy(arm.lower.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(qTarget));
+  const buttons = source?.gamepad?.buttons || [];
+  const tracking = source?.hand;
+  let indexCurl = buttons[0]?.value || 0;
+  let middleCurl = buttons[0]?.value || 0;
+  let thumbCurl = buttons[4]?.value || 0;
+  let secondaryCurl = buttons[5]?.value || 0;
+  if (tracking) {
+    const frame = currentXRFrame;
+    const space = renderer.xr.getReferenceSpace();
+    const wristPose = frame?.getJointPose(tracking.get('wrist'), space);
+    const readCurl = name => {
+      const pose = frame?.getJointPose(tracking.get(name), space);
+      if (!pose || !wristPose) return 0;
+      const d = pose.transform.position;
+      const w = wristPose.transform.position;
+      return THREE.MathUtils.clamp((0.19 - Math.hypot(d.x - w.x, d.y - w.y, d.z - w.z)) / 0.105, 0, 1);
+    };
+    indexCurl = readCurl('index-finger-tip');
+    middleCurl = readCurl('middle-finger-tip');
+    thumbCurl = readCurl('thumb-tip');
+    secondaryCurl = 0;
+  }
+  bendFinger(arm.fingers.index, indexCurl, 1.05, arm.left);
+  bendFinger(arm.fingers.middle, middleCurl, 1.05, arm.left);
+  bendFinger(arm.fingers.thumb, thumbCurl, 0.85, arm.left);
+  const distal = arm.fingers.index[2];
+  if (distal) distal.bone.quaternion.copy(distal.rest).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(arm.left ? -1 : 1, 0, 0), THREE.MathUtils.clamp(indexCurl * 0.9 + secondaryCurl, 0, 1) * 1.05));
+}
+
+function updateAvatarPose() {
+  if (!avatar || !avatarBones) return;
+  avatarRoot.updateMatrixWorld(true);
+  for (let index = 0; index < handObjects.length; index++) {
+    poseArm(avatarBones[index === 0 ? 'left' : 'right'], handObjects[index], handObjects[index].inputSource);
+    avatarRoot.updateMatrixWorld(true);
+  }
 }
 
 function isHandPressed(point) {
@@ -148,10 +289,12 @@ function updatePlayer(dt) {
     const pitch = THREE.MathUtils.clamp(head.rotation.x, -0.7, 0.7);
     avatar.rotation.x = pitch * 0.38;
     avatarRoot.rotation.y = head.rotation.y;
+    updateAvatarPose();
   }
 }
 
 renderer.setAnimationLoop((time, frame) => {
+  currentXRFrame = frame || null;
   const now = performance.now();
   const dt = Math.min((now - lastTime) / 1000, 0.04);
   lastTime = now;
@@ -163,6 +306,7 @@ renderer.setAnimationLoop((time, frame) => {
       const hand = handObjects[index];
       const handedness = index === 1 ? 'right' : 'left';
       const source = session.inputSources.find(input => input.handedness === handedness);
+      hand.inputSource = source || null;
       hand.tracked = !!source;
       hand.controller.visible = !!source;
       if (!source?.hand) continue;
