@@ -1,0 +1,870 @@
+import * as THREE from 'three';
+import { Store, playSound, buildBlock, buildButton, buildGuiPanel, getTexture } from './common.js';
+import { World } from './world.js';
+import { Avatar, buildArmPiece, buildHeadPiece } from './avatar.js';
+
+/* ================================================================== */
+/* Настройки (можно крутить)                                          */
+/* ================================================================== */
+const CFG = {
+  HAND_R: 0.065,        // радиус сферы-ладони
+  HEAD_R: 0.14,
+  GRAVITY: 9.8,
+  MAX_SPEED: 9.5,
+  DRAG: 0.12,           // сопротивление воздуха в полёте
+  LAUNCH_MULT: 1.12,    // усиление прыжка при отрыве рук
+  VR: { drop: 0.5, bodyR: 0.18, eye: 1.6 },       // тело под головой
+  DESK: { drop: 1.05, bodyR: 0.24, eye: 1.7 },
+  MAX_DUMMIES: 8,
+  MAX_PIECES: 24,
+};
+
+/* ================================================================== */
+/* Рендер, сцена, риг                                                  */
+/* ================================================================== */
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.03, 600);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+const mapRoot = new THREE.Group();
+scene.add(mapRoot);
+const dynRoot = new THREE.Group();   // манекены и оторванные части
+scene.add(dynRoot);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* ================================================================== */
+/* Состояние                                                           */
+/* ================================================================== */
+const world = new World();
+const P = new THREE.Vector3();       // позиция рига (начало координат комнаты)
+const V = new THREE.Vector3();       // скорость игрока
+let inXR = false;
+let needSpawn = true;
+let spawnName = null;
+let currentMap = null;
+let spawns = [], dummySpawns = [];
+let buttons = [], guis = [];
+const byName = new Map();            // имя -> [{kind,o,node}]
+const dummies = [], pieces = [];
+let skyMesh = null, lights = [];
+let launchHist = [];
+let hadContact = false;
+let comboT = 0;
+const hudMap = document.getElementById('hudMap');
+
+const hands = [0, 1].map(() => ({
+  tracked: false, local: new THREE.Vector3(), quat: new THREE.Quaternion(),
+  world: new THREE.Vector3(), prevWorld: new THREE.Vector3(), vel: new THREE.Vector3(),
+  last: null, contact: false, surface: 'normal', normal: new THREE.Vector3(0, 1, 0),
+  curl: [0, 0, 0], squeeze: 0, stick: false, source: null, grab: null, prevLocal: new THREE.Vector3(), hasPrev: false,
+}));
+
+const avatar = new Avatar(THREE, { fur: '#8b9099', skin: '#d9a2a8' });
+avatar.setHeadVisible(false);
+scene.add(avatar.root);
+
+/* ================================================================== */
+/* Ввод                                                                */
+/* ================================================================== */
+const grips = [0, 1].map((i) => {
+  const g = renderer.xr.getControllerGrip(i);
+  g.addEventListener('connected', (e) => { g.userData.source = e.data; });
+  g.addEventListener('disconnected', () => { g.userData.source = null; });
+  rig.add(g);
+  return g;
+});
+
+const keys = {};
+const mouse = { yaw: 0, pitch: 0, lmb: false, rmb: false, locked: false };
+addEventListener('keydown', (e) => { keys[e.code] = true; if (e.code === 'KeyL' && !e.repeat) loadLobby(); });
+addEventListener('keyup', (e) => { keys[e.code] = false; });
+canvas.addEventListener('mousedown', (e) => {
+  if (inXR) return;
+  if (!mouse.locked) { canvas.requestPointerLock && canvas.requestPointerLock(); return; }
+  if (e.button === 0) mouse.lmb = true;
+  if (e.button === 2) mouse.rmb = true;
+});
+addEventListener('mouseup', (e) => { if (e.button === 0) mouse.lmb = false; if (e.button === 2) mouse.rmb = false; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+document.addEventListener('pointerlockchange', () => { mouse.locked = document.pointerLockElement === canvas; });
+addEventListener('mousemove', (e) => {
+  if (!mouse.locked || inXR) return;
+  mouse.yaw -= e.movementX * 0.0022;
+  mouse.pitch = Math.max(-1.5, Math.min(1.5, mouse.pitch - e.movementY * 0.0022));
+});
+
+const _q = new THREE.Quaternion(), _e = new THREE.Euler(), _v = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
+let deskPoke = [0, 0];
+
+function readInput(dt) {
+  if (inXR) {
+    for (let i = 0; i < 2; i++) {
+      const g = grips[i], src = g.userData.source;
+      if (!src || !src.gamepad) continue;
+      const h = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : i;
+      const H = hands[h];
+      H.source = src;
+      H.tracked = g.visible;
+      if (!g.visible) continue;
+      H.local.copy(g.position);
+      H.quat.copy(g.quaternion);
+      const b = src.gamepad.buttons;
+      const val = (k) => (b[k] ? (b[k].pressed ? Math.max(b[k].value, 1) : b[k].value) : 0);
+      const touched = (k) => (b[k] && b[k].touched ? 0.55 : 0);
+      const trig = Math.max(val(0), touched(0) * 0.5);
+      const sq = val(1);
+      const thumb = Math.max(val(3), val(4), val(5), touched(3), touched(4), touched(5));
+      const k = Math.min(1, dt * 22);
+      H.curl[0] += (thumb - H.curl[0]) * k;
+      H.curl[1] += (trig - H.curl[1]) * k;
+      H.curl[2] += (sq - H.curl[2]) * k;
+      H.squeeze = sq;
+      H.stick = !!(b[3] && b[3].pressed);
+    }
+  } else {
+    // ПК: две руки перед камерой; ЛКМ / ПКМ - тычок вперёд, G - хват
+    const grab = keys.KeyG ? 1 : 0;
+    deskPoke[1] += ((mouse.lmb ? 1 : 0) - deskPoke[1]) * Math.min(1, dt * 14);
+    deskPoke[0] += (((mouse.rmb || keys.KeyE) ? 1 : 0) - deskPoke[0]) * Math.min(1, dt * 14);
+    _e.set(mouse.pitch, mouse.yaw, 0, 'YXZ');
+    _q.setFromEuler(_e);
+    for (let h = 0; h < 2; h++) {
+      const H = hands[h], s = h === 0 ? -1 : 1, p = deskPoke[h];
+      H.tracked = true;
+      _v.set(s * 0.26 * (1 - p), -0.3 * (1 - p), -0.5 - 0.55 * p).applyQuaternion(_q);
+      H.local.copy(camera.position).add(_v);
+      H.quat.copy(_q);
+      const c = p > 0.3 ? 0.05 : 0.35 + grab * 0.5;
+      H.curl[0] += (c - H.curl[0]) * Math.min(1, dt * 16);
+      H.curl[1] += (c - H.curl[1]) * Math.min(1, dt * 16);
+      H.curl[2] += ((grab ? 1 : c) - H.curl[2]) * Math.min(1, dt * 16);
+      H.squeeze = grab;
+    }
+  }
+}
+
+function haptic(h, strength = 0.4, ms = 40) {
+  const src = hands[h].source;
+  try {
+    const a = src && src.gamepad && ((src.gamepad.hapticActuators && src.gamepad.hapticActuators[0]) || src.gamepad.vibrationActuator);
+    if (!a) return;
+    if (a.pulse) a.pulse(strength, ms);
+    else if (a.playEffect) a.playEffect('dual-rumble', { duration: ms, strongMagnitude: strength, weakMagnitude: strength });
+  } catch (e) { /* без вибро */ }
+}
+
+/* ================================================================== */
+/* Физика игрока                                                       */
+/* ================================================================== */
+const tmpP = [0, 0, 0];
+
+function sweepHand(H, target, out) {
+  // Двигаем сферу от прошлой позиции к цели шагами, чтобы не пролетать сквозь тонкие блоки.
+  const last = H.last;
+  const dx = target[0] - last[0], dy = target[1] - last[1], dz = target[2] - last[2];
+  const dist = Math.hypot(dx, dy, dz);
+  const steps = Math.min(10, Math.max(1, Math.ceil(dist / 0.04)));
+  const p = [last[0], last[1], last[2]];
+  let hit = false;
+  for (let s = 1; s <= steps; s++) {
+    p[0] += dx / steps; p[1] += dy / steps; p[2] += dz / steps;
+    if (world.resolveSphere(p, CFG.HAND_R)) hit = true;
+  }
+  out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+  return hit;
+}
+
+function physics(dt) {
+  const prof = inXR ? CFG.VR : CFG.DESK;
+  const headL = camera.position;
+
+  if (needSpawn) applySpawn();
+
+  let anyContact = false;
+  const localVels = [];
+
+  if (inXR) {
+    for (let h = 0; h < 2; h++) {
+      const H = hands[h];
+      if (!H.tracked) { H.contact = false; H.last = null; H.hasPrev = false; continue; }
+      const target = [P.x + H.local.x, P.y + H.local.y, P.z + H.local.z];
+      if (!H.last) H.last = target.slice();
+      const out = [0, 0, 0];
+      const hit = sweepHand(H, target, out);
+      let dx = out[0] - target[0], dy = out[1] - target[1], dz = out[2] - target[2];
+      const moved = dx * dx + dy * dy + dz * dz > 1e-9;
+      const was = H.contact;
+      H.contact = hit && moved;
+      if (H.contact) {
+        const n = world.lastNormal;
+        H.normal.set(n[0], n[1], n[2]);
+        H.surface = world.lastCollider ? world.lastCollider.surface : 'normal';
+        if (H.surface === 'slippery') {
+          const dn = dx * n[0] + dy * n[1] + dz * n[2];
+          dx = n[0] * dn; dy = n[1] * dn; dz = n[2] * dn;
+        } else if (H.surface === 'bouncy') {
+          dx *= 2.1; dy *= 2.1; dz *= 2.1;
+        }
+        P.x += dx; P.y += dy; P.z += dz;
+        anyContact = true;
+        if (!was) haptic(h, 0.35, 30);
+        if (H.hasPrev) localVels.push(_v2.copy(H.prevLocal).sub(H.local).divideScalar(dt).clone());
+      }
+      H.last = out.slice();
+      H.prevLocal.copy(H.local);
+      H.hasPrev = true;
+    }
+  }
+
+  const now = performance.now() / 1000;
+  if (anyContact) {
+    if (localVels.length) {
+      const avg = new THREE.Vector3();
+      localVels.forEach((v) => avg.add(v));
+      avg.divideScalar(localVels.length);
+      launchHist.push({ t: now, v: avg, bouncy: hands.some((H) => H.contact && H.surface === 'bouncy') });
+    }
+    V.set(0, 0, 0);
+  } else {
+    if (hadContact) {
+      // отрыв: берём самый сильный толчок за последние 0.12 с
+      let best = null;
+      for (const e of launchHist) if (now - e.t < 0.12 && (!best || e.v.lengthSq() > best.v.lengthSq())) best = e;
+      if (best) {
+        V.copy(best.v).multiplyScalar(CFG.LAUNCH_MULT * (best.bouncy ? 1.25 : 1));
+        if (V.length() < 0.6) V.set(0, 0, 0);
+      }
+    }
+    V.y -= CFG.GRAVITY * dt;
+    V.multiplyScalar(1 - Math.min(1, CFG.DRAG * dt));
+    if (V.length() > CFG.MAX_SPEED) V.setLength(CFG.MAX_SPEED);
+    P.addScaledVector(V, dt);
+  }
+  launchHist = launchHist.filter((e) => now - e.t < 0.3);
+  hadContact = anyContact;
+
+  // ПК: ходьба
+  let grounded = false;
+  if (!inXR) {
+    const fx = -Math.sin(mouse.yaw), fz = -Math.cos(mouse.yaw);
+    const rx = Math.cos(mouse.yaw), rz = -Math.sin(mouse.yaw);
+    let mx = 0, mz = 0;
+    if (keys.KeyW) { mx += fx; mz += fz; }
+    if (keys.KeyS) { mx -= fx; mz -= fz; }
+    if (keys.KeyD) { mx += rx; mz += rz; }
+    if (keys.KeyA) { mx -= rx; mz -= rz; }
+    const l = Math.hypot(mx, mz) || 1;
+    const sp = keys.ShiftLeft ? 7 : 4.2;
+    const k = Math.min(1, dt * (hadGround ? 12 : 2.5));
+    V.x += (mx / l * sp * (mx || mz ? 1 : 0) - V.x) * k;
+    V.z += (mz / l * sp * (mx || mz ? 1 : 0) - V.z) * k;
+    if (keys.Space && hadGround) { V.y = 5.6; hadGround = false; }
+  }
+
+  // тело и голова
+  const hp = [P.x + headL.x, P.y + headL.y, P.z + headL.z];
+  const bp = [hp[0], hp[1] - prof.drop, hp[2]];
+  const b0 = [bp[0], bp[1], bp[2]], h0 = [hp[0], hp[1], hp[2]];
+  let bodyHit = world.resolveSphere(bp, prof.bodyR);
+  const bn = world.lastNormal.slice();
+  const bs = world.lastCollider ? world.lastCollider.surface : 'normal';
+  const headHit = world.resolveSphere(hp, CFG.HEAD_R);
+  const hn = world.lastNormal.slice();
+  if (bodyHit || headHit) {
+    // смещение тела и головы применяем к ригу
+    let sx = 0, sy = 0, sz = 0;
+    if (bodyHit) { sx += bp[0] - b0[0]; sy += bp[1] - b0[1]; sz += bp[2] - b0[2]; }
+    if (headHit) { sx += hp[0] - h0[0]; sy += hp[1] - h0[1]; sz += hp[2] - h0[2]; }
+    P.x += sx; P.y += sy; P.z += sz;
+    const hit = (n, surf) => {
+      const vn = V.x * n[0] + V.y * n[1] + V.z * n[2];
+      if (vn < 0) {
+        const rest = surf === 'bouncy' ? 0.92 : 0;
+        V.x -= n[0] * vn * (1 + rest); V.y -= n[1] * vn * (1 + rest); V.z -= n[2] * vn * (1 + rest);
+      }
+      if (n[1] > 0.6 && !anyContact) {
+        const f = Math.exp(-(surf === 'slippery' ? 0.4 : 7) * dt);
+        V.x *= f; V.z *= f;
+      }
+    };
+    if (bodyHit) { hit(bn, bs); if (bn[1] > 0.5) grounded = true; }
+    if (headHit) hit(hn, 'normal');
+  }
+  hadGround = grounded;
+
+  if (P.y + headL.y < (currentMap ? currentMap.killY ?? -40 : -40)) respawn();
+
+  // итоговые позиции рук
+  for (let h = 0; h < 2; h++) {
+    const H = hands[h];
+    H.prevWorld.copy(H.world);
+    tmpP[0] = P.x + H.local.x; tmpP[1] = P.y + H.local.y; tmpP[2] = P.z + H.local.z;
+    if (inXR && H.tracked) { world.resolveSphere(tmpP, CFG.HAND_R); H.last = tmpP.slice(); }
+    H.world.set(tmpP[0], tmpP[1], tmpP[2]);
+    if (dt > 0) H.vel.lerp(_v3.copy(H.world).sub(H.prevWorld).divideScalar(dt), 0.5);
+  }
+
+  rig.position.copy(P);
+}
+let hadGround = false;
+
+function respawn(name) { needSpawn = true; spawnName = name || null; }
+
+function applySpawn() {
+  needSpawn = false;
+  let list = spawns;
+  if (spawnName) { const f = spawns.filter((s) => s.name === spawnName); if (f.length) list = f; }
+  const s = list.length ? list[Math.floor(Math.random() * list.length)] : { pos: [0, 0.05, 0], rot: [0, 0, 0] };
+  const hl = camera.position.lengthSq() > 0.01 ? camera.position : _v.set(0, (inXR ? CFG.VR : CFG.DESK).eye, 0);
+  P.set(s.pos[0] - hl.x, s.pos[1] + 1.1 - hl.y, s.pos[2] - hl.z);
+  V.set(0, 0, 0);
+  if (!inXR) { mouse.yaw = (s.rot[1] || 0) * Math.PI / 180; mouse.pitch = 0; }
+  hands.forEach((H) => { H.last = null; H.hasPrev = false; });
+  launchHist = [];
+  hadContact = false;
+}
+
+/* ================================================================== */
+/* Манекены и оторванные части                                         */
+/* ================================================================== */
+const DUMMY_COLORS = { fur: '#a2907c', skin: '#c99c90' };
+const qz90 = (s) => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), s * Math.PI / 2);
+
+class Dummy {
+  constructor(pos, yaw) {
+    this.av = new Avatar(THREE, DUMMY_COLORS);
+    dynRoot.add(this.av.root);
+    this.pos = pos.clone();
+    this.vel = new THREE.Vector3();
+    this.yaw = yaw;
+    this.hasHead = true;
+    this.hasArm = [true, true];
+    this.grounded = false;
+    this.hs = [0, 1].map(() => ({ cur: pos.clone(), plant: pos.clone(), from: pos.clone(), t: 1 }));
+    this.init = false;
+  }
+  dispose() { dynRoot.remove(this.av.root); disposeTree(this.av.root, true); }
+
+  update(dt) {
+    const v = this.vel;
+    v.y -= CFG.GRAVITY * dt;
+    this.pos.addScaledVector(v, dt);
+    const bp = [this.pos.x, this.pos.y - 0.5, this.pos.z];
+    const b0 = bp.slice();
+    this.grounded = false;
+    for (let it = 0; it < 2; it++) {
+      if (world.resolveSphere(bp, 0.2)) {
+        const n = world.lastNormal;
+        const vn = v.x * n[0] + v.y * n[1] + v.z * n[2];
+        const surf = world.lastCollider ? world.lastCollider.surface : 'normal';
+        if (vn < 0) { const rest = surf === 'bouncy' ? 0.9 : 0.05; v.x -= n[0] * vn * (1 + rest); v.y -= n[1] * vn * (1 + rest); v.z -= n[2] * vn * (1 + rest); }
+        if (n[1] > 0.5) { this.grounded = true; const f = Math.exp(-(surf === 'slippery' ? 0.5 : 4) * dt); v.x *= f; v.z *= f; }
+      }
+    }
+    this.pos.x += bp[0] - b0[0]; this.pos.y += bp[1] - b0[1]; this.pos.z += bp[2] - b0[2];
+    if (this.hasHead) {
+      const hp = [this.pos.x, this.pos.y, this.pos.z];
+      if (world.resolveSphere(hp, 0.15)) { this.pos.set(hp[0], hp[1], hp[2]); }
+    }
+    if (this.pos.y < (currentMap ? currentMap.killY ?? -40 : -40)) { this.dead = true; return; }
+    v.multiplyScalar(1 - Math.min(1, 0.05 * dt));
+
+    const sp = Math.hypot(v.x, v.z);
+    if (sp > 0.5) {
+      const ty = Math.atan2(-v.x, -v.z);
+      let d = ty - this.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+      this.yaw += d * Math.min(1, dt * 3);
+    }
+
+    const A = this.av;
+    const yq = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.yaw);
+    const headQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.28, this.yaw, 0, 'YXZ'));
+    const fwd = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+
+    if (!this.init) {
+      // первый кадр: сначала ставим тело, чтобы знать, где плечи
+      const rest = [0, 1].map(() => ({ pos: this.pos, quat: yq, curl: [0, 0, 0] }));
+      A.setPose({ pos: this.pos, quat: headQ }, rest, dt);
+    }
+    const handPoses = [0, 1].map((h) => {
+      const S = A.arms[h].shoulderPos;
+      const st = this.hs[h];
+      const s = h === 0 ? -1 : 1;
+      if (!this.init) { st.cur.copy(S); st.plant.copy(S); }
+      // куда рука хочет встать
+      const gx = S.x + right.x * s * 0.06 + fwd.x * 0.2, gz = S.z + right.z * s * 0.06 + fwd.z * 0.2;
+      const hit = world.raycast(gx, S.y + 0.15, gz, 0, -1, 0, 1.5);
+      const want = hit ? new THREE.Vector3(gx, S.y + 0.15 - hit.t + 0.035, gz) : new THREE.Vector3(S.x + fwd.x * 0.1, S.y - 0.6, S.z + fwd.z * 0.1);
+      const other = this.hs[1 - h];
+      if (st.t >= 1 && st.plant.distanceTo(want) > 0.34 && (other.t >= 0.5)) {
+        st.from.copy(st.cur); st.plant.copy(want); st.t = 0;
+      }
+      if (st.t < 1) {
+        st.t = Math.min(1, st.t + dt / 0.17);
+        st.cur.lerpVectors(st.from, st.plant, st.t);
+        st.cur.y += Math.sin(st.t * Math.PI) * 0.13;
+      } else if (!st.held) {
+        // стоим на месте; если земля уехала - следим по вертикали
+        st.cur.copy(st.plant);
+        if (hit) { st.cur.y = want.y; st.plant.y = want.y; }
+      }
+      return { pos: st.cur, quat: yq.clone().multiply(qz90(h === 0 ? -1 : 1)), curl: [0.3, 0.38, 0.4] };
+    });
+    this.init = true;
+    A.setPose({ pos: this.pos, quat: headQ }, handPoses, dt);
+    A.setHeadVisible(this.hasHead);
+    A.setArmVisible(0, this.hasArm[0]);
+    A.setArmVisible(1, this.hasArm[1]);
+  }
+}
+
+class Piece {
+  constructor(kind, side, pos, quat) {
+    this.kind = kind; this.side = side;
+    this.mesh = kind === 'head' ? buildHeadPiece(THREE, DUMMY_COLORS) : buildArmPiece(THREE, DUMMY_COLORS, side === 0);
+    this.mesh.position.copy(pos); this.mesh.quaternion.copy(quat);
+    this.pos = pos.clone();
+    this.vel = new THREE.Vector3();
+    this.spin = new THREE.Vector3();
+    this.held = -1;
+    this.r = kind === 'head' ? 0.13 : 0.1;
+    dynRoot.add(this.mesh);
+  }
+  update(dt) {
+    if (this.held >= 0) {
+      const H = hands[this.held];
+      this.pos.copy(H.world);
+      this.mesh.quaternion.copy(H.quat);
+      this.mesh.position.copy(this.pos);
+      return;
+    }
+    this.vel.y -= CFG.GRAVITY * dt;
+    this.pos.addScaledVector(this.vel, dt);
+    const p = [this.pos.x, this.pos.y, this.pos.z];
+    if (world.resolveSphere(p, this.r)) {
+      const n = world.lastNormal;
+      const vn = this.vel.x * n[0] + this.vel.y * n[1] + this.vel.z * n[2];
+      if (vn < 0) { this.vel.x -= n[0] * vn * 1.35; this.vel.y -= n[1] * vn * 1.35; this.vel.z -= n[2] * vn * 1.35; }
+      const f = Math.exp(-3 * dt); this.vel.x *= f; this.vel.z *= f;
+      this.spin.multiplyScalar(0.9);
+      this.pos.set(p[0], p[1], p[2]);
+    }
+    const w = this.spin.length();
+    if (w > 0.01) { _q.setFromAxisAngle(_v.copy(this.spin).normalize(), w * dt); this.mesh.quaternion.premultiply(_q); }
+    this.mesh.position.copy(this.pos);
+    if (this.pos.y < -80) this.dead = true;
+  }
+}
+
+function disposeTree(o, keepShared) {
+  o.traverse((n) => {
+    if (n.geometry) n.geometry.dispose();
+  });
+}
+
+function spawnDummy(targetName) {
+  let list = dummySpawns;
+  if (targetName) { const f = dummySpawns.filter((d) => d.name === targetName); if (f.length) list = f; }
+  const ds = list.length ? list[Math.floor(Math.random() * list.length)] : null;
+  const head = _v.set(P.x + camera.position.x, P.y + camera.position.y, P.z + camera.position.z);
+  const pos = ds ? new THREE.Vector3(ds.pos[0], ds.pos[1] + 1.1, ds.pos[2]) : new THREE.Vector3(head.x - Math.sin(mouse.yaw) * 1.4, head.y, head.z - Math.cos(mouse.yaw) * 1.4);
+  const yaw = Math.atan2(-(head.x - pos.x), -(head.z - pos.z));
+  dummies.push(new Dummy(pos, yaw));
+  if (dummies.length > CFG.MAX_DUMMIES) dummies.shift().dispose();
+}
+
+function clearDummies() {
+  dummies.splice(0).forEach((d) => d.dispose());
+  pieces.splice(0).forEach((p) => { dynRoot.remove(p.mesh); disposeTree(p.mesh); });
+  hands.forEach((H) => { H.grab = null; });
+}
+
+/* ---- взаимодействие рук с манекенами и кусками ---- */
+function interactDummies(dt) {
+  const hr = 0.1;
+  for (let h = 0; h < 2; h++) {
+    const H = hands[h];
+    if (!H.tracked) continue;
+    const hv = H.vel;
+
+    // толчки
+    for (const d of dummies) {
+      const spheres = [[d.pos, 0.17, d.hasHead], [_v2.set(d.pos.x, d.pos.y - 0.4, d.pos.z), 0.24, true]];
+      for (const [c, r, on] of spheres) {
+        if (!on) continue;
+        const dx = c.x - H.world.x, dy = c.y - H.world.y, dz = c.z - H.world.z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < r + hr && dist > 1e-4) {
+          const n = _v3.set(dx / dist, dy / dist, dz / dist);
+          const rel = hv.x * n.x + hv.y * n.y + hv.z * n.z - (d.vel.x * n.x + d.vel.y * n.y + d.vel.z * n.z);
+          if (rel > 0) { d.vel.addScaledVector(n, Math.min(rel, 9) * 0.85); if (d.vel.length() > 10) d.vel.setLength(10); }
+          d.pos.addScaledVector(n, (r + hr - dist) * 0.5);
+          if (rel > 1.5) haptic(h, 0.3, 25);
+        }
+      }
+    }
+
+    // хват
+    if (H.squeeze > 0.6 && !H.grab) {
+      let best = null, bd = 0.17;
+      const consider = (kind, ref, part, pos) => { const dd = pos.distanceTo(H.world); if (dd < bd) { bd = dd; best = { kind, ref, part }; } };
+      for (const d of dummies) {
+        if (d.hasHead) consider('dummy', d, 'head', d.pos);
+        for (let a = 0; a < 2; a++) if (d.hasArm[a]) consider('dummy', d, 'arm' + a, d.hs[a].cur);
+      }
+      for (const p of pieces) if (p.held < 0) consider('piece', p, '', p.pos);
+      if (best) {
+        H.grab = best;
+        if (best.kind === 'piece') { best.ref.held = h; }
+        else if (best.part !== 'head') best.ref.hs[+best.part[3]].held = true;
+        haptic(h, 0.5, 40);
+      }
+    }
+    if (H.grab) {
+      const g = H.grab;
+      if (H.squeeze < 0.35) {
+        if (g.kind === 'piece') { g.ref.held = -1; g.ref.vel.copy(H.vel).multiplyScalar(1.0); g.ref.spin.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8); }
+        else if (g.part !== 'head') g.ref.hs[+g.part[3]].held = false;
+        H.grab = null;
+      } else if (g.kind === 'dummy') {
+        const d = g.ref;
+        if (g.part === 'head') {
+          // тянем манекен за голову; рвём, если сильно дёрнули
+          const anchor = d.av.neck;
+          const dist = H.world.distanceTo(anchor);
+          d.vel.addScaledVector(_v3.copy(H.world).sub(d.pos), 18 * dt);
+          if (dist > 0.5 && d.hasHead) {
+            d.hasHead = false;
+            const pc = new Piece('head', 0, H.world, H.quat);
+            pc.held = h; pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
+            playSound('pop', 0.3); haptic(h, 0.9, 80);
+          }
+        } else {
+          const a = +g.part[3];
+          const st = d.hs[a];
+          st.cur.copy(H.world); st.plant.copy(H.world); st.t = 1;
+          const dist = H.world.distanceTo(d.av.arms[a].shoulderPos);
+          d.vel.addScaledVector(_v3.copy(H.world).sub(d.av.arms[a].shoulderPos).setY(0), 4 * dt);
+          if (dist > 0.82 && d.hasArm[a]) {
+            d.hasArm[a] = false; st.held = false;
+            const pc = new Piece('arm', a, H.world, H.quat);
+            pc.held = h; pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
+            playSound('pop', 0.3); haptic(h, 0.9, 80);
+          }
+        }
+      }
+    }
+  }
+  while (pieces.length > CFG.MAX_PIECES) { const p = pieces.shift(); dynRoot.remove(p.mesh); disposeTree(p.mesh); hands.forEach((H) => { if (H.grab && H.grab.ref === p) H.grab = null; }); }
+}
+
+/* ================================================================== */
+/* Кнопки и GUI                                                        */
+/* ================================================================== */
+const tipPool = Array.from({ length: 6 }, () => new THREE.Vector3());
+
+function interactUI(dt) {
+  const tips = [];
+  let n = 0;
+  for (let h = 0; h < 2; h++) {
+    if (!hands[h].tracked) continue;
+    for (const f of ['index', 'middle', 'thumb']) {
+      avatar.tipWorld(h, f, tipPool[n]);
+      tips.push({ h, p: tipPool[n] });
+      n++;
+    }
+  }
+
+  for (const b of buttons) {
+    if (!b.group.visible) continue;
+    let target = 0, hh = 0;
+    for (const t of tips) {
+      _v.copy(t.p).applyMatrix4(b.inv);
+      const inside = b.built.shape === 'cyl' ? Math.hypot(_v.x, _v.y) < b.built.half + 0.012 : (Math.abs(_v.x) < b.built.half + 0.012 && Math.abs(_v.y) < b.built.half + 0.012);
+      if (!inside) continue;
+      const top = b.built.plate + b.built.capH;
+      if (_v.z > b.built.plate - 0.02 && _v.z < top + 0.012) {
+        const d = Math.max(0, Math.min(b.built.travel, top - (_v.z - 0.01)));
+        if (d > target) { target = d; hh = t.h; }
+      }
+    }
+    b.depth += (target - b.depth) * Math.min(1, dt * (target > b.depth ? 40 : 14));
+    b.built.cap.position.z = b.built.restZ - b.depth;
+    b.cd -= dt;
+    if (!b.pressed && b.depth > b.built.travel * 0.7 && b.cd <= 0) {
+      b.pressed = true; b.cd = 0.25;
+      haptic(hh, 0.6, 50);
+      if (b.o.sound && b.o.sound !== 'none') playSound(b.o.sound);
+      runActions(b.o.actions || []);
+    } else if (b.pressed && b.depth < b.built.travel * 0.3) b.pressed = false;
+  }
+
+  for (const g of guis) {
+    if (!g.group.visible) continue;
+    let hover = -1;
+    const now = new Set();
+    for (const t of tips) {
+      _v.copy(t.p).applyMatrix4(g.inv);
+      if (Math.abs(_v.x) > g.panel.w / 2 + 0.02 || Math.abs(_v.y) > g.panel.h / 2 + 0.02 || _v.z < -0.05 || _v.z > 0.07) continue;
+      const idx = g.panel.hit(_v.x, _v.y);
+      if (idx < 0) continue;
+      hover = idx;
+      if (_v.z < 0.02) now.add(idx);
+    }
+    for (const idx of now) {
+      if (!g.down.has(idx)) {
+        playSound('click', 0.2);
+        const hh = tips.length ? tips[0].h : 1; haptic(hh, 0.5, 40);
+        const bt = g.buttons[idx];
+        if (bt) runActions(bt.actions || []);
+      }
+    }
+    g.down = now;
+    g.panel.set(hover, now.size ? [...now][0] : -1);
+  }
+}
+
+/* ================================================================== */
+/* Действия кнопок                                                     */
+/* ================================================================== */
+function setVisible(entry, v) {
+  entry.node.visible = v;
+  if (entry.kind === 'block') world.setActive(entry.o.id, v && entry.o.collide !== false);
+}
+
+function runActions(list) {
+  for (const a of list) {
+    const targets = a.target ? (byName.get(a.target) || []) : [];
+    switch (a.type) {
+      case 'sound': playSound(a.value); break;
+      case 'toggle': case 'toggleGui': targets.forEach((e) => setVisible(e, !e.node.visible)); break;
+      case 'show': case 'openGui': targets.forEach((e) => setVisible(e, true)); break;
+      case 'hide': case 'closeGui': targets.forEach((e) => setVisible(e, false)); break;
+      case 'setColor': targets.forEach((e) => { if (e.kind === 'block') e.node.material.color.set(a.value || '#ffffff'); }); break;
+      case 'spawnDummy': spawnDummy(a.target); break;
+      case 'clearDummies': clearDummies(); break;
+      case 'teleport': respawn(a.target); break;
+      case 'loadMap': if (a.value) loadMap(a.value); break;
+      case 'loadLobby': loadLobby(); break;
+      default: break;
+    }
+  }
+}
+
+/* ================================================================== */
+/* Загрузка карты                                                      */
+/* ================================================================== */
+function makeSky(top, bottom) {
+  const g = new THREE.SphereGeometry(300, 24, 16);
+  const pos = g.attributes.position, col = [];
+  const t = new THREE.Color(top), b = new THREE.Color(bottom), c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i) / 300;
+    c.copy(b).lerp(t, Math.min(1, Math.max(0, (y + 0.05) * 1.5)));
+    col.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  return new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false }));
+}
+
+function register(name, entry) {
+  if (!name) return;
+  if (!byName.has(name)) byName.set(name, []);
+  byName.get(name).push(entry);
+}
+
+function applyTransform(node, o) {
+  node.position.set(o.pos[0], o.pos[1], o.pos[2]);
+  node.rotation.set((o.rot[0] || 0) * Math.PI / 180, (o.rot[1] || 0) * Math.PI / 180, (o.rot[2] || 0) * Math.PI / 180, 'XYZ');
+}
+
+let loading = false;
+let pendingLoad = null;
+export async function loadMap(id) {
+  if (loading) { pendingLoad = id; return; }   // запрос во время загрузки не теряем
+  loading = true;
+  try {
+    let map = await Store.get(id);
+    if (!map) { const lid = await Store.lobbyId(); map = lid ? await Store.get(lid) : null; }
+    if (!map) throw new Error('Нет карт');
+
+    clearDummies();
+    while (mapRoot.children.length) { const c = mapRoot.children.pop(); disposeTree(c); }
+    if (skyMesh) { scene.remove(skyMesh); skyMesh = null; }
+    buttons = []; guis = []; spawns = []; dummySpawns = []; byName.clear();
+    currentMap = map;
+
+    skyMesh = makeSky(map.sky.top, map.sky.bottom);
+    scene.add(skyMesh);
+    scene.fog = new THREE.Fog(map.fog.color, map.fog.near, map.fog.far);
+    const L = map.light || { ambient: 0.85, sun: 0.9 };
+    mapRoot.add(new THREE.HemisphereLight(map.sky.top, '#74787c', L.ambient * 2.3));
+    const sun = new THREE.DirectionalLight('#ffffff', L.sun * 2.4);
+    sun.position.set(30, 60, 25);
+    mapRoot.add(sun);
+
+    const maps = await Store.list();
+    const blocks = [];
+    for (const o of map.objects) {
+      switch (o.type) {
+        case 'block': {
+          const mesh = buildBlock(THREE, o, map);
+          mesh.visible = o.visible !== false;
+          mapRoot.add(mesh);
+          blocks.push({ ...o, visible: o.visible !== false });
+          register(o.name, { kind: 'block', o, node: mesh });
+          break;
+        }
+        case 'spawn': spawns.push(o); break;
+        case 'dummyspawn': dummySpawns.push(o); break;
+        case 'button': {
+          const built = buildButton(THREE, o);
+          applyTransform(built.group, o);
+          built.group.visible = o.visible !== false;
+          mapRoot.add(built.group);
+          built.group.updateMatrixWorld(true);
+          buttons.push({ o, built, group: built.group, inv: built.group.matrixWorld.clone().invert(), depth: 0, pressed: false, cd: 0 });
+          register(o.name, { kind: 'button', o, node: built.group });
+          break;
+        }
+        case 'gui': case 'maplist': {
+          let def = o;
+          if (o.type === 'maplist') {
+            def = { ...o, buttons: maps.filter((m) => !m.lobby).map((m) => ({ label: m.name, actions: [{ type: 'sound', value: 'chime' }, { type: 'loadMap', value: m.id }] })) };
+            if (!def.buttons.length) def.text = 'Карт пока нет. Создай их в редакторе.';
+          }
+          const panel = buildGuiPanel(THREE, def);
+          applyTransform(panel.group, o);
+          panel.group.visible = o.visible !== false;
+          mapRoot.add(panel.group);
+          panel.group.updateMatrixWorld(true);
+          guis.push({ o, panel, group: panel.group, buttons: def.buttons, inv: panel.group.matrixWorld.clone().invert(), down: new Set() });
+          register(o.name, { kind: 'gui', o, node: panel.group });
+          break;
+        }
+        default: break;
+      }
+    }
+    world.setObjects(blocks);
+    respawn();
+    hudMap.textContent = map.name;
+    if (!map.lobby) history.replaceState(null, '', '?map=' + encodeURIComponent(map.id));
+    else history.replaceState(null, '', location.pathname);
+  } catch (e) {
+    console.error(e);
+    hudMap.textContent = 'Ошибка загрузки карты: ' + e.message;
+  } finally {
+    loading = false;
+    if (pendingLoad) { const next = pendingLoad; pendingLoad = null; loadMap(next); }
+  }
+}
+
+async function loadLobby() {
+  const id = await Store.lobbyId();
+  if (id) await loadMap(id);
+}
+
+/* ================================================================== */
+/* Главный цикл                                                        */
+/* ================================================================== */
+const clock = new THREE.Clock();
+const headWorld = new THREE.Vector3();
+
+function frame() {
+  const dt = Math.min(0.05, clock.getDelta()) || 0.016;
+
+  if (!inXR) {
+    _e.set(mouse.pitch, mouse.yaw, 0, 'YXZ');
+    camera.quaternion.setFromEuler(_e);
+    camera.position.set(0, CFG.DESK.eye, 0);
+  }
+  readInput(dt);
+  physics(dt);
+
+  // возврат в лобби: обе стики нажаты секунду
+  if (inXR && hands[0].stick && hands[1].stick) { comboT += dt; if (comboT > 1) { comboT = -5; loadLobby(); } }
+  else if (comboT > -4) comboT = 0; else comboT += dt;
+
+  headWorld.set(P.x + camera.position.x, P.y + camera.position.y, P.z + camera.position.z);
+  avatar.setPose(
+    { pos: headWorld, quat: camera.quaternion },
+    hands.map((H) => ({ pos: H.world, quat: H.quat, curl: H.curl })),
+    dt,
+  );
+  avatar.setArmVisible(0, hands[0].tracked);
+  avatar.setArmVisible(1, hands[1].tracked);
+
+  interactUI(dt);
+  interactDummies(dt);
+  for (const d of dummies) d.update(dt);
+  for (let i = dummies.length - 1; i >= 0; i--) if (dummies[i].dead) dummies.splice(i, 1)[0].dispose();
+  for (const p of pieces) p.update(dt);
+  for (let i = pieces.length - 1; i >= 0; i--) if (pieces[i].dead) { dynRoot.remove(pieces[i].mesh); pieces.splice(i, 1); }
+
+  if (skyMesh) skyMesh.position.copy(headWorld);
+  renderer.render(scene, camera);
+}
+
+/* ================================================================== */
+/* Старт                                                               */
+/* ================================================================== */
+const overlay = document.getElementById('overlay');
+const msg = document.getElementById('msg');
+
+async function enterVR() {
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+    await renderer.xr.setSession(session);
+  } catch (e) {
+    msg.textContent = 'Не удалось войти в VR: ' + e.message;
+  }
+}
+
+renderer.xr.addEventListener('sessionstart', () => {
+  inXR = true; overlay.style.display = 'none'; hudMap.style.display = 'none';
+  avatar.setHeadVisible(false);
+  respawn();
+});
+renderer.xr.addEventListener('sessionend', () => {
+  inXR = false; overlay.style.display = ''; hudMap.style.display = '';
+  respawn();
+});
+
+document.getElementById('btnDesktop').addEventListener('click', () => {
+  overlay.style.display = 'none';
+  canvas.requestPointerLock && canvas.requestPointerLock();
+  playSound('none');
+});
+
+(async function boot() {
+  const btnVR = document.getElementById('btnVR');
+  if (navigator.xr && (await navigator.xr.isSessionSupported('immersive-vr').catch(() => false))) {
+    btnVR.disabled = false;
+    btnVR.addEventListener('click', enterVR);
+  } else {
+    btnVR.textContent = 'VR недоступен в этом браузере';
+    msg.textContent = 'WebXR требует HTTPS или localhost. На Quest см. README.';
+  }
+  await Store.init();
+  const q = new URLSearchParams(location.search).get('map');
+  if (q) await loadMap(q); else await loadLobby();
+  renderer.setAnimationLoop(frame);
+})();
+
+// для отладки из консоли
+window.__gt = { P, V, hands, world, loadMap, runActions, dummies, pieces, spawnDummy };
