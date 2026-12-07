@@ -212,16 +212,24 @@ function physics(dt) {
       const out = [0, 0, 0];
       const hit = sweepHand(H, target, out);
       const was = H.contact;
-      if (hit) {
-        const n = world.lastNormal;
-        H.normal.set(n[0], n[1], n[2]);
-        H.surface = world.lastCollider ? world.lastCollider.surface : 'normal';
+      const sweepNormal = hit ? world.lastNormal.slice() : null;
+      const sweepSurface = hit && world.lastCollider ? world.lastCollider.surface : 'normal';
+      const endpoint = target.slice();
+      const endpointTouch = world.resolveSphere(endpoint, CFG.HAND_R + 0.012);
+      const endpointNormal = endpointTouch ? world.lastNormal.slice() : null;
+      const endpointSurface = endpointTouch && world.lastCollider ? world.lastCollider.surface : 'normal';
+      if (endpointTouch) {
+        H.normal.set(endpointNormal[0], endpointNormal[1], endpointNormal[2]);
+        H.surface = endpointSurface;
+      } else if (!was && hit) {
+        H.normal.set(sweepNormal[0], sweepNormal[1], sweepNormal[2]);
+        H.surface = sweepSurface;
       }
-      if (hit || was) {
-        const anchor = was ? H.last : out;
-        let dx = was ? H.last[0] - target[0] : out[0] - target[0];
-        let dy = was ? H.last[1] - target[1] : out[1] - target[1];
-        let dz = was ? H.last[2] - target[2] : out[2] - target[2];
+      if (hit || endpointTouch || was) {
+        const anchor = was ? H.last : endpointTouch ? endpoint : out;
+        let dx = was ? H.last[0] - target[0] : anchor[0] - target[0];
+        let dy = was ? H.last[1] - target[1] : anchor[1] - target[1];
+        let dz = was ? H.last[2] - target[2] : anchor[2] - target[2];
         const moved = dx * dx + dy * dy + dz * dz > 1e-9;
         if (H.surface === 'slippery') {
           const dn = dx * H.normal.x + dy * H.normal.y + dz * H.normal.z;
@@ -235,9 +243,9 @@ function physics(dt) {
           .add(P)
           .add(headL);
         const reach = Math.hypot(shoulder.x - anchor[0], shoulder.y - anchor[1], shoulder.z - anchor[2]);
-        H.contact = H.surface === 'slippery' ? hit && moved : reach <= CFG.HAND_REACH;
+        H.contact = endpointTouch && reach <= CFG.HAND_REACH && (H.surface !== 'slippery' || moved);
         if (H.contact) anyContact = true;
-        if (!was && hit) haptic(h, 0.35, 30);
+        if (!was && (hit || endpointTouch)) haptic(h, 0.35, 30);
       } else {
         H.contact = false;
       }
