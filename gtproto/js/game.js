@@ -76,7 +76,7 @@ const hands = [0, 1].map(() => ({
   tracked: false, local: new THREE.Vector3(), quat: new THREE.Quaternion(),
   world: new THREE.Vector3(), prevWorld: new THREE.Vector3(), vel: new THREE.Vector3(),
   last: null, contact: false, surface: 'normal', normal: new THREE.Vector3(0, 1, 0),
-  curl: [0, 0, 0], squeeze: 0, stick: false, source: null, grab: null, prevLocal: new THREE.Vector3(), hasPrev: false,
+  curl: [0, 0, 0], squeeze: 0, trigger: 0, fist: false, stick: false, source: null, grab: null, prevLocal: new THREE.Vector3(), hasPrev: false,
 }));
 
 const avatar = new Avatar(THREE, { fur: '#8b9099', skin: '#d9a2a8' });
@@ -118,6 +118,7 @@ let deskPoke = [0, 0];
 
 function readInput(dt) {
   if (inXR) {
+    for (const H of hands) { H.tracked = false; H.fist = false; H.trigger = 0; }
     for (let i = 0; i < 2; i++) {
       const g = grips[i], src = g.userData.source;
       if (!src || !src.gamepad) continue;
@@ -133,7 +134,9 @@ function readInput(dt) {
       const touched = (k) => (b[k] && b[k].touched ? 0.55 : 0);
       const trig = Math.max(val(0), touched(0) * 0.5);
       const sq = val(1);
-      const thumb = Math.max(val(3), val(4), val(5), touched(3), touched(4), touched(5));
+      H.trigger = trig;
+      H.fist = sq > 0.72 && trig > 0.72;
+      const thumb = Math.max(val(3), val(4), val(5), touched(3), touched(4), touched(5), H.fist ? 1 : 0);
       const k = Math.min(1, dt * 22);
       H.curl[0] += (thumb - H.curl[0]) * k;
       H.curl[1] += (trig - H.curl[1]) * k;
@@ -151,13 +154,15 @@ function readInput(dt) {
     for (let h = 0; h < 2; h++) {
       const H = hands[h], s = h === 0 ? -1 : 1, p = deskPoke[h];
       H.tracked = true;
+      H.trigger = p;
+      H.fist = p > 0.65 && grab > 0.65;
       _v.set(s * 0.26 * (1 - p), -0.3 * (1 - p), -0.5 - 0.55 * p).applyQuaternion(_q);
       H.local.copy(camera.position).add(_v);
       H.quat.copy(_q);
       const c = p > 0.3 ? 0.05 : 0.35 + grab * 0.5;
-      H.curl[0] += (c - H.curl[0]) * Math.min(1, dt * 16);
-      H.curl[1] += (c - H.curl[1]) * Math.min(1, dt * 16);
-      H.curl[2] += ((grab ? 1 : c) - H.curl[2]) * Math.min(1, dt * 16);
+      H.curl[0] += ((H.fist ? 1 : c) - H.curl[0]) * Math.min(1, dt * 16);
+      H.curl[1] += ((H.fist ? 1 : c) - H.curl[1]) * Math.min(1, dt * 16);
+      H.curl[2] += ((H.fist || grab ? 1 : c) - H.curl[2]) * Math.min(1, dt * 16);
       H.squeeze = grab;
     }
   }
@@ -622,6 +627,8 @@ function clearTearEffects() {
 
 const qz90 = (s) => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), s * Math.PI / 2);
 
+const punchMarkMaterial = new THREE.MeshBasicMaterial({ color: 0x493f42, transparent: true, opacity: 0.52, depthWrite: false, side: THREE.DoubleSide });
+
 class Dummy {
   constructor(pos, yaw) {
     this.av = new Avatar(THREE, DUMMY_COLORS);
@@ -653,12 +660,42 @@ class Dummy {
     this.headHeld = false;
     this.headTearT = 0;
     this.grounded = false;
+    this.downTimer = 0;
+    this.punchCooldown = [0, 0];
+    this.hitMarks = [];
     this.hs = [0, 1].map(() => ({ cur: pos.clone(), prev: pos.clone(), plant: pos.clone(), from: pos.clone(), elbow: pos.clone(), elbowPrev: pos.clone(), t: 1, tearT: 0, held: false }));
     this.av.head.children[0].position.z = 0;
     this.init = false;
   }
   dispose() { dynRoot.remove(this.av.root); dynRoot.remove(this.spineMesh); disposeTree(this.av.root, true); }
   headPosition(out = new THREE.Vector3()) { return out.copy(this.pos).add(this.headOffset); }
+
+  addPunchMark(point, normal, part) {
+    let parent = this.av.head;
+    if (part.startsWith('arm')) parent = this.av.arms[+part[3]].wrist;
+    else if (part === 'body') {
+      parent = this.av.segs.reduce((best, seg) => seg.position.distanceToSquared(point) < best.position.distanceToSquared(point) ? seg : best, this.av.segs[0]);
+    }
+    this.av.root.updateMatrixWorld(true);
+    const localPoint = parent.worldToLocal(point.clone());
+    const worldQ = parent.getWorldQuaternion(new THREE.Quaternion());
+    const localNormal = normal.clone().applyQuaternion(worldQ.invert()).normalize();
+    const radius = part.startsWith('arm') ? 0.018 : 0.027;
+    const mark = new THREE.Mesh(
+      new THREE.CircleGeometry(radius, 12),
+      punchMarkMaterial,
+    );
+    mark.position.copy(localPoint).addScaledVector(localNormal, 0.006);
+    mark.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), localNormal);
+    mark.scale.set(1, 0.72, 1);
+    parent.add(mark);
+    this.hitMarks.push(mark);
+    if (this.hitMarks.length > 8) {
+      const oldest = this.hitMarks.shift();
+      oldest.parent?.remove(oldest);
+      oldest.geometry.dispose();
+    }
+  }
 
   updateSpine(dt) {
     if (!this.hasHead) { this.spineMesh.count = 0; return; }
@@ -740,6 +777,8 @@ class Dummy {
 
   update(dt) {
     const v = this.vel;
+    if (this.grounded) this.downTimer = Math.max(0, this.downTimer - dt);
+    for (let h = 0; h < 2; h++) this.punchCooldown[h] = Math.max(0, this.punchCooldown[h] - dt);
     if (!this.headHeld) {
       if (this.ragdoll && this.hasHead) {
         const headMotion = _v.copy(this.headOffset).sub(this.headPrev).multiplyScalar(Math.exp(-2.8 * dt));
@@ -760,7 +799,7 @@ class Dummy {
         this.bodyTurn.setFromAxisAngle(_v3.copy(this.angularVelocity).divideScalar(angularSpeed), angularSpeed * dt);
         this.bodyQ.premultiply(this.bodyTurn).normalize();
       }
-      this.angularVelocity.multiplyScalar(Math.exp(-1.5 * dt));
+      this.angularVelocity.multiplyScalar(Math.exp(-(this.downTimer > 0 ? 1.8 : (this.grounded ? 8 : 2.8)) * dt));
     } else {
       const sp = Math.hypot(v.x, v.z);
       if (sp > 0.5) {
@@ -783,8 +822,17 @@ class Dummy {
         const vn = v.x * n[0] + v.y * n[1] + v.z * n[2];
         const surf = world.lastCollider ? world.lastCollider.surface : 'normal';
         if (vn < 0) { const rest = surf === 'bouncy' ? 0.9 : 0.05; v.x -= n[0] * vn * (1 + rest); v.y -= n[1] * vn * (1 + rest); v.z -= n[2] * vn * (1 + rest); }
-        if (n[1] > 0.5) { this.grounded = true; const f = Math.exp(-(surf === 'slippery' ? 0.5 : 4) * dt); v.x *= f; v.z *= f; }
+        if (n[1] > 0.5) {
+          this.grounded = true;
+          const drag = surf === 'slippery' ? 0.5 : (this.ragdoll ? (this.downTimer > 0 ? 5 : 12) : 4);
+          const f = Math.exp(-drag * dt);
+          v.x *= f; v.z *= f;
+        }
       }
+    }
+    if (this.ragdoll && this.downTimer <= 0 && this.grounded) {
+      v.set(0, 0, 0);
+      this.angularVelocity.set(0, 0, 0);
     }
     this.pos.x += bp[0] - b0[0]; this.pos.y += bp[1] - b0[1]; this.pos.z += bp[2] - b0[2];
     if (this.hasHead) {
@@ -971,41 +1019,113 @@ function clearDummies() {
 }
 
 /* ---- взаимодействие рук с манекенами и кусками ---- */
+function releaseHandGrab(h) {
+  const H = hands[h], g = H.grab;
+  if (!g) return;
+  if (g.kind === 'piece') {
+    g.ref.held = -1;
+    g.ref.vel.copy(H.vel);
+    g.ref.spin.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8);
+  } else if (g.part === 'head') {
+    g.ref.headHeld = false;
+    g.ref.headPrev.copy(g.ref.headOffset);
+  } else if (g.part.startsWith('arm')) {
+    g.ref.hs[+g.part[3]].held = false;
+    g.ref.hs[+g.part[3]].prev.copy(g.ref.hs[+g.part[3]].cur);
+    g.ref.hs[+g.part[3]].tearT = 0;
+  }
+  H.grab = null;
+}
+
 function interactDummies(dt) {
-  const hr = 0.1;
+  const hr = 0.065;
   for (let h = 0; h < 2; h++) {
     const H = hands[h];
     if (!H.tracked) continue;
     const hv = H.vel;
+    if (H.fist && H.grab) releaseHandGrab(h);
 
-    // толчки
-    for (const d of dummies) {
-      const spheres = [[d.headPosition(), 0.17, d.hasHead], [d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), 0.24, true]];
-      for (const [c, r, on] of spheres) {
-        if (!on) continue;
-        const dx = c.x - H.world.x, dy = c.y - H.world.y, dz = c.z - H.world.z;
-        const dist = Math.hypot(dx, dy, dz);
-        if (dist < r + hr && dist > 1e-4) {
-          const n = _v3.set(dx / dist, dy / dist, dz / dist);
-          const rel = hv.x * n.x + hv.y * n.y + hv.z * n.z - (d.vel.x * n.x + d.vel.y * n.y + d.vel.z * n.z);
-          if (rel > 0) {
-            const impulse = n.clone().multiplyScalar(Math.min(rel, 9) * 0.85);
-            d.vel.add(impulse);
-            if (rel > 0.3) {
-              d.ragdoll = true;
-              const lever = H.world.clone().sub(d.pos);
-              d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, impulse).multiplyScalar(2.2));
+    if (H.fist && H.hasPrev) {
+      const segment = H.world.clone().sub(H.prevWorld);
+      const speed = segment.length() / Math.max(dt, 1e-4);
+      if (speed >= 1.35) {
+        const lengthSq = segment.lengthSq();
+        const strikeDirection = segment.clone().normalize();
+        let bestHit = null;
+        let bestDistance = Infinity;
+        for (const d of dummies) {
+          if (d.punchCooldown[h] > 0) continue;
+          const targets = [];
+          if (d.hasHead) targets.push({ center: d.headPosition(), radius: 0.14, part: 'head' });
+          targets.push({ center: d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), radius: 0.2, part: 'body' });
+          for (let a = 0; a < 2; a++) if (d.hasArm[a]) targets.push({ center: d.hs[a].cur.clone(), radius: 0.07, part: 'arm' + a });
+          for (const target of targets) {
+            const t = lengthSq > 1e-8 ? THREE.MathUtils.clamp(target.center.clone().sub(H.prevWorld).dot(segment) / lengthSq, 0, 1) : 0;
+            const closest = H.prevWorld.clone().addScaledVector(segment, t);
+            const distanceSq = closest.distanceToSquared(target.center);
+            const reach = target.radius + 0.075;
+            if (distanceSq <= reach * reach && distanceSq < bestDistance) {
+              bestDistance = distanceSq;
+              bestHit = { dummy: d, target, closest, distanceSq };
             }
-            if (d.vel.length() > 10) d.vel.setLength(10);
           }
-          d.pos.addScaledVector(n, (r + hr - dist) * 0.5);
-          if (rel > 1.5) haptic(h, 0.3, 25);
+        }
+        if (bestHit) {
+          const d = bestHit.dummy, target = bestHit.target;
+          const normal = bestHit.closest.clone().sub(target.center);
+          if (normal.lengthSq() < 1e-6) normal.copy(strikeDirection).negate();
+          normal.normalize();
+          const hitPoint = target.center.clone().addScaledVector(normal, target.radius);
+          strikeDirection.y += 0.12;
+          strikeDirection.normalize();
+          const impulse = THREE.MathUtils.clamp(1.7 + speed * 0.9, 2.5, 7.5);
+          d.ragdoll = true;
+          d.downTimer = 2;
+          d.punchCooldown[h] = 0.16;
+          d.vel.addScaledVector(strikeDirection, impulse);
+          d.vel.y += 0.45;
+          if (d.vel.length() > 9) d.vel.setLength(9);
+          const lever = hitPoint.clone().sub(d.pos);
+          d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, strikeDirection).multiplyScalar(5));
+          d.angularVelocity.add(new THREE.Vector3(strikeDirection.z, 0, -strikeDirection.x).multiplyScalar(1.8));
+          if (d.angularVelocity.length() > 9) d.angularVelocity.setLength(9);
+          d.addPunchMark(hitPoint, normal, target.part);
+          playSound('thud', 0.55);
+          haptic(h, 0.72, 55);
+        }
+      }
+    }
+
+    // толчки ладонью
+    if (!H.fist) {
+      for (const d of dummies) {
+        const spheres = [[d.headPosition(), 0.14, d.hasHead], [d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), 0.2, true]];
+        for (const [c, r, on] of spheres) {
+          if (!on) continue;
+          const dx = c.x - H.world.x, dy = c.y - H.world.y, dz = c.z - H.world.z;
+          const dist = Math.hypot(dx, dy, dz);
+          if (dist < r + hr && dist > 1e-4) {
+            const n = _v3.set(dx / dist, dy / dist, dz / dist);
+            const rel = hv.x * n.x + hv.y * n.y + hv.z * n.z - (d.vel.x * n.x + d.vel.y * n.y + d.vel.z * n.z);
+            if (rel > 0) {
+              const impulse = n.clone().multiplyScalar(Math.min(rel, 7) * 0.72);
+              d.vel.add(impulse);
+              if (rel > 0.3) {
+                d.ragdoll = true;
+                const lever = H.world.clone().sub(d.pos);
+                d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, impulse).multiplyScalar(2.2));
+              }
+              if (d.vel.length() > 10) d.vel.setLength(10);
+            }
+            d.pos.addScaledVector(n, (r + hr - dist) * 0.5);
+            if (rel > 1.5) haptic(h, 0.3, 25);
+          }
         }
       }
     }
 
     // хват
-    if (H.squeeze > 0.35 && !H.grab) {
+    if (H.squeeze > 0.35 && !H.grab && !H.fist) {
       let best = null, bd = 0.34;
       const consider = (kind, ref, part, pos) => {
         const dd = pos.distanceTo(H.world);
@@ -1031,10 +1151,7 @@ function interactDummies(dt) {
     if (H.grab) {
       const g = H.grab;
       if (H.squeeze < 0.2) {
-        if (g.kind === 'piece') { g.ref.held = -1; g.ref.vel.copy(H.vel).multiplyScalar(1.0); g.ref.spin.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8); }
-        else if (g.part === 'head') { g.ref.headHeld = false; g.ref.headPrev.copy(g.ref.headOffset); }
-        else if (g.part.startsWith('arm')) { g.ref.hs[+g.part[3]].held = false; g.ref.hs[+g.part[3]].prev.copy(g.ref.hs[+g.part[3]].cur); g.ref.hs[+g.part[3]].tearT = 0; }
-        H.grab = null;
+        releaseHandGrab(h);
       } else if (g.kind === 'dummy') {
         const d = g.ref;
         if (g.part === 'head') {
