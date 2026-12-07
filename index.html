@@ -103,7 +103,6 @@ loader.parse(bytes.buffer, '', gltf => {
   };
   avatarRoot.updateMatrixWorld(true);
   for (const side of ['left', 'right']) if (avatarBones[side].upper && avatarBones[side].lower && avatarBones[side].wrist) captureArmRest(avatarBones[side]);
-  console.log('AVATAR_DEBUG', { names: [...boneByName.keys()].filter(name => /Arm|Hand/.test(name)), skeleton: skeletonBones.map(bone => bone.name), arms: [avatarBones.left, avatarBones.right].map(arm => [arm.upper?.name, arm.lower?.name, arm.wrist?.name]), bounds: [bounds.min.toArray(), bounds.max.toArray()], scale });
 }, error => { console.error(error); });
 
 let verticalVelocity = 0;
