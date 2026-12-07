@@ -208,6 +208,13 @@ export class Avatar {
 
     this.headPos = _v(THREE);
     this.neck = _v(THREE);
+    this.neckLink = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.1, 1, 10), mats.fur);
+    this.neckLink.visible = false;
+    this.root.add(this.neckLink);
+    this._neckOffset = _v(THREE);
+    this._headBottom = _v(THREE);
+    this._neckDir = _v(THREE);
+    this._up = new THREE.Vector3(0, 1, 0);
     this.armVisible = [true, true];
     this._q = new THREE.Quaternion();
     this._e = new THREE.Euler();
@@ -220,19 +227,12 @@ export class Avatar {
   get hands() { return this.arms.map((a) => a.hand); }
 
   // head: {pos, quat}; hands: [{pos, quat, curl:[thumb,index,middle]}, ...] (0 - левая)
-  setPose(head, hands, dt = 0.016) {
+  setPose(head, hands, dt = 0.016, bodyAnchor = head.pos) {
     const THREE = this.THREE;
     const e = this._e.setFromQuaternion(head.quat, 'YXZ');
     const yaw = e.y, pitch = e.x, roll = e.z;
-
-    // тело догоняет голову по повороту
-    if (this.bodyYaw === null) this.bodyYaw = yaw;
-    let d = yaw - this.bodyYaw;
-    d = Math.atan2(Math.sin(d), Math.cos(d));
-    const lim = 0.6;
-    if (Math.abs(d) > lim) this.bodyYaw += d - Math.sign(d) * lim;
-    this.bodyYaw += d * Math.min(1, dt * 4);
-    const by = this.bodyYaw;
+    this.bodyYaw = yaw;
+    const by = yaw;
 
     const fwd = new THREE.Vector3(-Math.sin(by), 0, -Math.cos(by));
     const right = new THREE.Vector3(Math.cos(by), 0, -Math.sin(by));
@@ -243,12 +243,19 @@ export class Avatar {
     this.headPos.copy(head.pos);
 
     // наклон корпуса от наклона головы
-    const lean = pitch < 0 ? Math.min(-pitch, 1.35) * 0.85 : -Math.min(pitch, 0.9) * 0.3;
-    const side = THREE.MathUtils.clamp(roll, -0.8, 0.8) * 0.6;
+    const lean = THREE.MathUtils.clamp(-pitch, -1.2, 1.2) * 0.9;
+    const side = THREE.MathUtils.clamp(roll, -0.9, 0.9) * 0.8;
 
-    const neck = this.neck.copy(head.pos);
-    neck.y -= 0.165;
-    neck.addScaledVector(fwd, -0.01);
+    const neck = this.neck.copy(bodyAnchor).add(this._neckOffset.set(0, -0.165, 0).applyQuaternion(head.quat));
+    const headBottom = this._headBottom.set(0, -0.125, 0).applyQuaternion(head.quat).add(head.pos);
+    const neckDir = this._neckDir.subVectors(headBottom, neck);
+    const neckLength = neckDir.length();
+    this.neckLink.visible = neckLength > 0.09;
+    if (this.neckLink.visible) {
+      this.neckLink.position.copy(neck).add(headBottom).multiplyScalar(0.5);
+      this.neckLink.quaternion.setFromUnitVectors(this._up, neckDir.normalize());
+      this.neckLink.scale.set(1, neckLength, 1);
+    }
 
     const cur = new THREE.Vector3().copy(neck);
     const X = new THREE.Vector3(), Y = new THREE.Vector3(), Z = new THREE.Vector3(), m = new THREE.Matrix4();
