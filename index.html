@@ -66,9 +66,9 @@ for (let i = 0; i < 2; i++) {
   const controller = renderer.xr.getController(i);
   const palm = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 10), palmMaterial);
   controller.add(palm);
-  scene.add(controller);
+  rig.add(controller);
   const grip = renderer.xr.getControllerGrip(i);
-  scene.add(grip);
+  rig.add(grip);
   handObjects.push({ controller, grip, previous: new THREE.Vector3(), tracked: false, inputSource: null, bones: null, fingerCurls: { index: 0, middle: 0, thumb: 0, secondary: 0 } });
   controller.addEventListener('connected', event => { handObjects[i].inputSource = event.data; });
   controller.addEventListener('disconnected', () => { handObjects[i].inputSource = null; });
