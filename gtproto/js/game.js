@@ -61,7 +61,6 @@ let buttons = [], guis = [];
 const byName = new Map();            // имя -> [{kind,o,node}]
 const dummies = [], pieces = [];
 let skyMesh = null, lights = [];
-let launchHist = [];
 let hadContact = false;
 let comboT = 0;
 const hudMap = document.getElementById('hudMap');
@@ -230,31 +229,21 @@ function physics(dt) {
     }
   }
 
-  const now = performance.now() / 1000;
   if (anyContact) {
-    if (localVels.length) {
-      const avg = new THREE.Vector3();
-      localVels.forEach((v) => avg.add(v));
-      avg.divideScalar(localVels.length);
-      launchHist.push({ t: now, v: avg, bouncy: hands.some((H) => H.contact && H.surface === 'bouncy') });
-    }
     V.set(0, 0, 0);
-  } else {
-    if (hadContact) {
-      // отрыв: берём самый сильный толчок за последние 0.12 с
-      let best = null;
-      for (const e of launchHist) if (now - e.t < 0.12 && (!best || e.v.lengthSq() > best.v.lengthSq())) best = e;
-      if (best) {
-        V.copy(best.v).multiplyScalar(CFG.LAUNCH_MULT * (best.bouncy ? 1.25 : 1));
-        if (V.length() < 0.6) V.set(0, 0, 0);
-      }
+    if (localVels.length) {
+      localVels.forEach((v) => V.add(v));
+      V.divideScalar(localVels.length).multiplyScalar(CFG.LAUNCH_MULT);
+      if (hands.some((H) => H.contact && H.surface === 'bouncy')) V.multiplyScalar(1.25);
+      if (V.length() > CFG.MAX_SPEED) V.setLength(CFG.MAX_SPEED);
     }
+  } else {
+    if (hadContact && V.length() < 0.12) V.set(0, 0, 0);
     V.y -= CFG.GRAVITY * dt;
     V.multiplyScalar(1 - Math.min(1, CFG.DRAG * dt));
     if (V.length() > CFG.MAX_SPEED) V.setLength(CFG.MAX_SPEED);
     P.addScaledVector(V, dt);
   }
-  launchHist = launchHist.filter((e) => now - e.t < 0.3);
   hadContact = anyContact;
 
   // ПК: ходьба
@@ -334,7 +323,6 @@ function applySpawn() {
   V.set(0, 0, 0);
   if (!inXR) { mouse.yaw = (s.rot[1] || 0) * Math.PI / 180; mouse.pitch = 0; }
   hands.forEach((H) => { H.last = null; H.hasPrev = false; });
-  launchHist = [];
   hadContact = false;
 }
 
@@ -353,13 +341,19 @@ class Dummy {
     this.yaw = yaw;
     this.hasHead = true;
     this.hasArm = [true, true];
+    this.headOffset = new THREE.Vector3();
+    this.headHeld = false;
+    this.headTearT = 0;
     this.grounded = false;
-    this.hs = [0, 1].map(() => ({ cur: pos.clone(), plant: pos.clone(), from: pos.clone(), t: 1 }));
+    this.hs = [0, 1].map(() => ({ cur: pos.clone(), plant: pos.clone(), from: pos.clone(), t: 1, tearT: 0 }));
+    this.av.head.children[0].position.z = 0;
     this.init = false;
   }
   dispose() { dynRoot.remove(this.av.root); disposeTree(this.av.root, true); }
+  headPosition(out = new THREE.Vector3()) { return out.copy(this.pos).add(this.headOffset); }
 
   update(dt) {
+    if (!this.headHeld) this.headOffset.multiplyScalar(Math.exp(-4 * dt));
     const v = this.vel;
     v.y -= CFG.GRAVITY * dt;
     this.pos.addScaledVector(v, dt);
@@ -377,8 +371,8 @@ class Dummy {
     }
     this.pos.x += bp[0] - b0[0]; this.pos.y += bp[1] - b0[1]; this.pos.z += bp[2] - b0[2];
     if (this.hasHead) {
-      const hp = [this.pos.x, this.pos.y, this.pos.z];
-      if (world.resolveSphere(hp, 0.15)) { this.pos.set(hp[0], hp[1], hp[2]); }
+      const hp = [this.pos.x + this.headOffset.x, this.pos.y + this.headOffset.y, this.pos.z + this.headOffset.z];
+      if (world.resolveSphere(hp, 0.15)) this.headOffset.set(hp[0] - this.pos.x, hp[1] - this.pos.y, hp[2] - this.pos.z);
     }
     if (this.pos.y < (currentMap ? currentMap.killY ?? -40 : -40)) { this.dead = true; return; }
     v.multiplyScalar(1 - Math.min(1, 0.05 * dt));
@@ -392,7 +386,7 @@ class Dummy {
 
     const A = this.av;
     const yq = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.yaw);
-    const headQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.28, this.yaw, 0, 'YXZ'));
+    const headQ = yq;
     const fwd = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
@@ -426,7 +420,7 @@ class Dummy {
       return { pos: st.cur, quat: yq.clone().multiply(qz90(h === 0 ? -1 : 1)), curl: [0.3, 0.38, 0.4] };
     });
     this.init = true;
-    A.setPose({ pos: this.pos, quat: headQ }, handPoses, dt);
+    A.setPose({ pos: this.headPosition(_v2), quat: headQ }, handPoses, dt, this.pos);
     A.setHeadVisible(this.hasHead);
     A.setArmVisible(0, this.hasArm[0]);
     A.setArmVisible(1, this.hasArm[1]);
@@ -504,7 +498,7 @@ function interactDummies(dt) {
 
     // толчки
     for (const d of dummies) {
-      const spheres = [[d.pos, 0.17, d.hasHead], [_v2.set(d.pos.x, d.pos.y - 0.4, d.pos.z), 0.24, true]];
+      const spheres = [[d.headPosition(), 0.17, d.hasHead], [d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), 0.24, true]];
       for (const [c, r, on] of spheres) {
         if (!on) continue;
         const dx = c.x - H.world.x, dy = c.y - H.world.y, dz = c.z - H.world.z;
@@ -520,49 +514,68 @@ function interactDummies(dt) {
     }
 
     // хват
-    if (H.squeeze > 0.6 && !H.grab) {
-      let best = null, bd = 0.17;
-      const consider = (kind, ref, part, pos) => { const dd = pos.distanceTo(H.world); if (dd < bd) { bd = dd; best = { kind, ref, part }; } };
+    if (H.squeeze > 0.35 && !H.grab) {
+      let best = null, bd = 0.34;
+      const consider = (kind, ref, part, pos) => {
+        const dd = pos.distanceTo(H.world);
+        if (dd < bd) { bd = dd; best = { kind, ref, part, offset: pos.clone().sub(H.world) }; }
+      };
       for (const d of dummies) {
-        if (d.hasHead) consider('dummy', d, 'head', d.pos);
+        if (d.hasHead) consider('dummy', d, 'head', d.headPosition(_v2));
+        consider('dummy', d, 'body', d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)));
         for (let a = 0; a < 2; a++) if (d.hasArm[a]) consider('dummy', d, 'arm' + a, d.hs[a].cur);
       }
       for (const p of pieces) if (p.held < 0) consider('piece', p, '', p.pos);
       if (best) {
         H.grab = best;
         if (best.kind === 'piece') { best.ref.held = h; }
-        else if (best.part !== 'head') best.ref.hs[+best.part[3]].held = true;
+        else if (best.part === 'head') best.ref.headHeld = true;
+        else if (best.part.startsWith('arm')) best.ref.hs[+best.part[3]].held = true;
         haptic(h, 0.5, 40);
       }
     }
     if (H.grab) {
       const g = H.grab;
-      if (H.squeeze < 0.35) {
+      if (H.squeeze < 0.2) {
         if (g.kind === 'piece') { g.ref.held = -1; g.ref.vel.copy(H.vel).multiplyScalar(1.0); g.ref.spin.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8); }
-        else if (g.part !== 'head') g.ref.hs[+g.part[3]].held = false;
+        else if (g.part === 'head') g.ref.headHeld = false;
+        else if (g.part.startsWith('arm')) { g.ref.hs[+g.part[3]].held = false; g.ref.hs[+g.part[3]].tearT = 0; }
         H.grab = null;
       } else if (g.kind === 'dummy') {
         const d = g.ref;
         if (g.part === 'head') {
-          // тянем манекен за голову; рвём, если сильно дёрнули
-          const anchor = d.av.neck;
-          const dist = H.world.distanceTo(anchor);
-          d.vel.addScaledVector(_v3.copy(H.world).sub(d.pos), 18 * dt);
-          if (dist > 0.5 && d.hasHead) {
+          const headPos = d.headPosition(_v2);
+          const target = _v3.copy(H.world).add(g.offset);
+          d.headOffset.lerp(target.sub(d.pos), Math.min(1, dt * 40));
+          d.vel.addScaledVector(d.headOffset, 6 * dt);
+          const stretch = d.headOffset.length();
+          d.headTearT = stretch > 0.55 ? d.headTearT + dt : Math.max(0, d.headTearT - dt * 3);
+          if (d.headTearT > 0.1 && d.hasHead) {
             d.hasHead = false;
-            const pc = new Piece('head', 0, H.world, H.quat);
+            d.headHeld = false;
+            const pc = new Piece('head', 0, headPos, H.quat);
             pc.held = h; pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
             playSound('pop', 0.3); haptic(h, 0.9, 80);
           }
-        } else {
+        } else if (g.part === 'body') {
+          const target = _v3.copy(H.world).add(g.offset);
+          target.y += 0.4;
+          const delta = target.sub(d.pos);
+          d.vel.addScaledVector(delta, 72 * dt);
+          d.vel.lerp(H.vel, Math.min(1, dt * 6));
+          if (d.vel.length() > 8) d.vel.setLength(8);
+        } else if (g.part.startsWith('arm')) {
           const a = +g.part[3];
           const st = d.hs[a];
-          st.cur.copy(H.world); st.plant.copy(H.world); st.t = 1;
-          const dist = H.world.distanceTo(d.av.arms[a].shoulderPos);
-          d.vel.addScaledVector(_v3.copy(H.world).sub(d.av.arms[a].shoulderPos).setY(0), 4 * dt);
-          if (dist > 0.82 && d.hasArm[a]) {
+          st.cur.copy(H.world).add(g.offset); st.plant.copy(st.cur); st.t = 1;
+          const shoulder = d.av.arms[a].shoulderPos;
+          const delta = _v3.copy(st.cur).sub(shoulder);
+          const dist = delta.length();
+          d.vel.addScaledVector(delta.setY(0), 8 * dt);
+          st.tearT = dist > 0.88 ? st.tearT + dt : Math.max(0, st.tearT - dt * 3);
+          if (st.tearT > 0.1 && d.hasArm[a]) {
             d.hasArm[a] = false; st.held = false;
-            const pc = new Piece('arm', a, H.world, H.quat);
+            const pc = new Piece('arm', a, st.cur, H.quat);
             pc.held = h; pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
             playSound('pop', 0.3); haptic(h, 0.9, 80);
           }
