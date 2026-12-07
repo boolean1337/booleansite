@@ -16,6 +16,7 @@ const CFG = {
   PUSH_HISTORY: 8,
   PUSH_LIMIT: 0.4,
   PUSH_MAX_SPEED: 6.5,
+  HAND_REACH: 1.1,
   VR: { drop: 0.5, bodyR: 0.18, eye: 1.6 },       // тело под головой
   DESK: { drop: 1.05, bodyR: 0.24, eye: 1.7 },
   MAX_DUMMIES: 8,
@@ -210,23 +211,35 @@ function physics(dt) {
       if (!H.last) H.last = target.slice();
       const out = [0, 0, 0];
       const hit = sweepHand(H, target, out);
-      let dx = out[0] - target[0], dy = out[1] - target[1], dz = out[2] - target[2];
-      const moved = dx * dx + dy * dy + dz * dz > 1e-9;
       const was = H.contact;
-      H.contact = hit && moved;
-      if (H.contact) {
+      if (hit) {
         const n = world.lastNormal;
         H.normal.set(n[0], n[1], n[2]);
         H.surface = world.lastCollider ? world.lastCollider.surface : 'normal';
+      }
+      if (hit || was) {
+        const anchor = was ? H.last : out;
+        let dx = was ? H.last[0] - target[0] : out[0] - target[0];
+        let dy = was ? H.last[1] - target[1] : out[1] - target[1];
+        let dz = was ? H.last[2] - target[2] : out[2] - target[2];
+        const moved = dx * dx + dy * dy + dz * dz > 1e-9;
         if (H.surface === 'slippery') {
-          const dn = dx * n[0] + dy * n[1] + dz * n[2];
-          dx = n[0] * dn; dy = n[1] * dn; dz = n[2] * dn;
+          const dn = dx * H.normal.x + dy * H.normal.y + dz * H.normal.z;
+          dx = H.normal.x * dn; dy = H.normal.y * dn; dz = H.normal.z * dn;
         } else if (H.surface === 'bouncy') {
           dx *= 2.1; dy *= 2.1; dz *= 2.1;
         }
         P.x += dx; P.y += dy; P.z += dz;
-        anyContact = true;
-        if (!was) haptic(h, 0.35, 30);
+        const shoulder = _v.set(h === 0 ? -0.175 : 0.175, -0.21, 0)
+          .applyQuaternion(camera.quaternion)
+          .add(P)
+          .add(headL);
+        const reach = Math.hypot(shoulder.x - anchor[0], shoulder.y - anchor[1], shoulder.z - anchor[2]);
+        H.contact = H.surface === 'slippery' ? hit && moved : reach <= CFG.HAND_REACH;
+        if (H.contact) anyContact = true;
+        if (!was && hit) haptic(h, 0.35, 30);
+      } else {
+        H.contact = false;
       }
       H.last = out.slice();
       H.prevLocal.copy(H.local);
