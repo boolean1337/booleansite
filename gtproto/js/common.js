@@ -28,7 +28,7 @@ export const SURFACES = [
   ['slippery', 'Скользкая'],
   ['bouncy', 'Прыгучая'],
 ];
-export const SOUNDS = ['click', 'beep', 'pop', 'chime', 'thud', 'buzz', 'none'];
+export const SOUNDS = ['click', 'beep', 'pop', 'chime', 'thud', 'buzz', 'hit', 'boom', 'coin', 'none'];
 export const BUTTON_STYLES = [['round', 'Круглая'], ['square', 'Квадратная'], ['big', 'Большая']];
 export const ACTION_TYPES = [
   ['sound', 'Проиграть звук', 'value'],
@@ -44,6 +44,9 @@ export const ACTION_TYPES = [
   ['teleport', 'Телепорт на спавн', 'target?'],
   ['loadMap', 'Загрузить карту', 'map'],
   ['loadLobby', 'Вернуться в лобби', ''],
+  ['toggleDoor', 'Открыть/закрыть дверь', 'target'],
+  ['openDoor', 'Открыть дверь', 'target'],
+  ['closeDoor', 'Закрыть дверь', 'target'],
 ];
 
 /* ------------------------------------------------------------------ */
@@ -89,8 +92,25 @@ export const Store = {
     const list = await this.list();
     if (!list.some((m) => m.lobby)) {
       for (const m of defaultMaps()) await this.save(m);
+    } else {
+      try { await this.migrate(list); } catch (e) { console.warn('migrate', e); }
     }
     return mode;
+  },
+
+  // Дописывает новые стандартные карты и дополнения лобби в уже сохранённые данные
+  async migrate(list) {
+    const defs = defaultMaps();
+    if (!list.some((m) => m.name === 'Mine')) await this.save(defs.find((m) => m.name === 'Mine'));
+    const lobby = list.find((m) => m.lobby);
+    const lm = lobby && await this.get(lobby.id);
+    if (!lm) return;
+    const have = new Set(lm.objects.map((o) => o.type + ':' + o.name));
+    let changed = false;
+    for (const o of defs.find((m) => m.lobby).objects) {
+      if (o.addon && !have.has(o.type + ':' + o.name)) { lm.objects.push(o); changed = true; }
+    }
+    if (changed) await this.save(lm);
   },
 
   async list() {
@@ -170,6 +190,12 @@ export function playSound(name, volume = 0.25) {
       case 'chime': tone('sine', 660, 660, 0.35, 0.8); tone('sine', 990, 990, 0.4, 0.6, 0.09); break;
       case 'thud': tone('sine', 130, 45, 0.18, 1.2); break;
       case 'buzz': tone('sawtooth', 130, 110, 0.22, 0.6); break;
+      case 'hit': tone('square', 240, 80, 0.08, 0.9); tone('sine', 120, 60, 0.12, 0.8); break;
+      case 'boom': tone('sawtooth', 95, 22, 0.8, 1.7); tone('square', 210, 28, 0.5, 1); break;
+      case 'fuse': tone('sawtooth', 2100, 1500, 0.06, 0.12); break;
+      case 'coin': tone('sine', 1400, 1400, 0.08, 0.7); tone('sine', 1900, 1900, 0.22, 0.6, 0.07); break;
+      case 'engine': tone('sawtooth', 68 + Math.random() * 10, 58, 0.16, 0.45); break;
+      case 'grind': tone('sawtooth', 160 + Math.random() * 40, 90, 0.25, 0.5); break;
       default: tone('sine', 600, 600, 0.08);
     }
   } catch (e) { /* аудио недоступно */ }
@@ -513,6 +539,20 @@ function pedestal(name, x, z, h, buttonName, label, actions, color) {
   ];
 }
 
+// Дополнения лобби: переработчик и демо-дверь. Добавляются и в уже сохранённое лобби (см. Store.migrate).
+function lobbyAddons() {
+  const door = B('Test door', [0, 1.5, -6], [3, 3, 0.3], { texture: 'metal', color: '#8d969c', door: { move: [0, 3, 0], time: 1.6, open: false, deadly: true } });
+  const list = [
+    { id: uid('r'), type: 'recycler', name: 'Recycler', pos: [-9, 0, -9], rot: [0, 42, 0] },
+    door,
+    B('Door post L', [-2.1, 1.5, -6], [1.2, 3, 0.6], { texture: 'concrete' }),
+    B('Door post R', [2.1, 1.5, -6], [1.2, 3, 0.6], { texture: 'concrete' }),
+    ...pedestal('Door', 0, -4.2, 1.0, 'Door button', 'Дверь', [{ type: 'toggleDoor', target: 'Test door' }], '#3f9a52'),
+  ];
+  list.forEach((o) => { o.addon = true; });
+  return list;
+}
+
 export function defaultMaps() {
   const maps = [];
 
@@ -538,6 +578,7 @@ export function defaultMaps() {
     ...pedestal('Dummy', 5, -10, 1.0, 'Spawn dummy', 'Манекен', [{ type: 'spawnDummy', target: 'Dummy spawn' }, { type: 'sound', value: 'pop' }], '#58708a'),
     ...pedestal('Clear', 6.3, -10, 1.0, 'Clear dummies', 'Убрать', [{ type: 'clearDummies' }, { type: 'sound', value: 'thud' }], '#5b5f64'),
     DS('Dummy spawn', [5.6, 0.0, -7.5]),
+    ...lobbyAddons(),
   );
   maps.push(lobby);
 
@@ -609,6 +650,21 @@ export function defaultMaps() {
   );
   maps.push(tower);
 
+  // ---------------- Шахта ----------------
+  const mine = newMap('Mine');
+  mine.sky = { top: '#7a828a', bottom: '#4a5057' };
+  mine.fog = { color: '#101316', near: 5, far: 40 };
+  mine.light = { ambient: 0.9, sun: 0.15 };
+  mine.objects.push(
+    { id: uid('n'), type: 'mine', name: 'Mine', pos: [0, 0, 0], rot: [0, 0, 0], seed: 1337 },
+    { id: uid('r'), type: 'recycler', name: 'Recycler', pos: [-2.9, 0, -2.2], rot: [0, 53, 0] },
+    SP([0, 0.05, 0.5], 0),
+    ...pedestal('Lobby', 2.4, 2.4, 1.0, 'To lobby', 'Лобби', [{ type: 'loadLobby' }], '#5b5f64'),
+    ...pedestal('Dummy', 3.6, 1.6, 1.0, 'Spawn dummy', 'Манекен', [{ type: 'spawnDummy' }, { type: 'sound', value: 'pop' }], '#58708a'),
+    DS('Dummy spawn', [3.2, 0, -1.2]),
+  );
+  maps.push(mine);
+
   return maps;
 }
 
@@ -627,6 +683,8 @@ export function makeObject(type, pos = [0, 1, 0]) {
     case 'gui': return GUI('GUI', pos, 0, 'Заголовок', 'Текст', [{ label: 'OK', actions: [{ type: 'closeGui', target: 'GUI' }] }]);
     case 'maplist': return { id: uid('m'), type: 'maplist', name: 'Map selector', pos, rot: [0, 0, 0], title: 'Карты', text: '', w: 1.5, visible: true, buttons: [] };
     case 'dummyspawn': return DS('Dummy spawn', pos);
+    case 'mine': return { id: uid('n'), type: 'mine', name: 'Mine', pos: [0, 0, 0], rot: [0, 0, 0], seed: 1337 };
+    case 'recycler': return { id: uid('r'), type: 'recycler', name: 'Recycler', pos, rot: [0, 0, 0] };
     default: return null;
   }
 }
