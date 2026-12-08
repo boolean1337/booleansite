@@ -23,7 +23,7 @@ export function createGameplay(ctx) {
   try { S.coins = Math.max(0, parseInt(localStorage.getItem(COIN_KEY) || '0', 10) || 0); } catch (e) { /* без хранилища */ }
   const saveCoins = () => { try { localStorage.setItem(COIN_KEY, String(S.coins)); } catch (e) { /* ок */ } };
 
-  const O = { open: false, tab: 0, itemIdx: 0, mapIdx: 0, maps: [], gun: null, fly: false, flySpeed: 5, gunCd: 0 };
+  const O = { god: false, instant: false, grav: 1, speed: 1, open: false, tab: 0, itemIdx: 0, mapIdx: 0, maps: [], gun: null, fly: false, flySpeed: 5, gunCd: 0 };
 
   const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), v4 = new THREE.Vector3();
   const q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion();
@@ -69,6 +69,9 @@ export function createGameplay(ctx) {
     pMesh.instanceMatrix.needsUpdate = true;
     if (pMesh.instanceColor) pMesh.instanceColor.needsUpdate = true;
   }
+
+  const safeKill = (dir) => { if (!O.god) ctx.killPlayer(dir); };
+  const safeSever = (h, dir) => { if (!O.god) ctx.severHand(h, dir); };
 
   const flashes = [];
   function flash(pos, radius) {
@@ -173,10 +176,22 @@ export function createGameplay(ctx) {
       held: -1, holdOff: new THREE.Vector3(), holdQ: new THREE.Quaternion(), natural: true,
       radius: kind === 'tool' ? ITEM_DEFS[key].radius : 0.075 + (opt.size || 0) * 0.02,
       worn: false, contents: [], fuse: -1, lit: false, running: false, cd: 0, tipPrev: [], hasTipPrev: false,
-      sleep: 0, engT: 0, sparkT: 0, wornYaw: 0, spillT: 0, dead: false,
+      sleep: 0, engT: 0, sparkT: 0, wornYaw: 0, spillT: 0, dead: false, invM: 1, invI: 25, rest: 0.2, shape: null,
     };
+    if (kind === 'tool') {
+      const k = it.def.scale;
+      it.shape = it.def.shape.map((c) => [c[0] * k, c[1] * k, c[2] * k, c[3] * k]);
+      it.mesh.quaternion.setFromAxisAngle(Y, Math.random() * 6.28);
+      it.spin.set(rand(-1.5, 1.5), 0, rand(-1.5, 1.5));
+    } else {
+      it.shape = [[0, 0, 0, it.radius]];
+      it.rest = 0.35;
+      it.mesh.quaternion.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5, Math.random() + 0.2).normalize();
+    }
+    let R = 0.06;
+    for (const c of it.shape) R = Math.max(R, Math.hypot(c[0], c[1], c[2]) + c[3]);
+    it.invI = 1 / (0.3 * R * R);
     it.mesh.position.copy(it.pos);
-    it.mesh.quaternion.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5, Math.random() + 0.2).normalize();
     root.add(it.mesh);
     S.items.push(it);
     // ограничение числа свободных кусков руды
@@ -211,7 +226,7 @@ export function createGameplay(ctx) {
     const H = hands[h];
     if (it.worn) { it.worn = false; if (S.worn === it) S.worn = null; }
     it.held = h; H.item = it; it.sleep = 0; it.hasTipPrev = false;
-    it.natural = !(it.def && (it.def.hold || it.def.holdX));
+    it.natural = true;
     if (it.natural) {
       q1.copy(H.quat).invert();
       it.holdOff.copy(it.pos).sub(H.world).applyQuaternion(q1);
@@ -223,9 +238,9 @@ export function createGameplay(ctx) {
   function release(h) {
     const H = hands[h], it = H.item;
     if (!it) return;
-    H.item = null; it.held = -1; it.hasTipPrev = false;
+    H.item = null; H.extra = null; it.held = -1; it.hasTipPrev = false;
     it.vel.copy(H.vel); if (it.vel.length() > 14) it.vel.setLength(14);
-    it.spin.set(rand(-4, 4), rand(-4, 4), rand(-4, 4));
+    it.spin.set(rand(-1, 1), rand(-1, 1), rand(-1, 1));
     it.running = false;
     H.grabCd = 0.3;
     if (it.key === 'backpack') {
@@ -269,6 +284,7 @@ export function createGameplay(ctx) {
     if (!dep.alive) return;
     dep.hits++;
     const need = HITS[tier][dep.ore];
+    if (O.instant) dep.hits = need;
     const stage = Math.min(3, Math.floor((dep.hits / need) * 4));
     if (dep.model) dep.model.userData.setStage(stage);
     burst(dep.center, ORE_COLORS[dep.ore], 7, 2.2, dep.normal, 1);
@@ -310,6 +326,7 @@ export function createGameplay(ctx) {
     return list;
   }
 
+  const SAW_PTS = Array.from({ length: 12 }, (_, i) => [0.08 + i * 0.058, 0.01, 0]);   // вся шина, а не только кончик
   function updateTool(it, dt) {
     const d = it.def, h = it.held, H = hands[h];
     it.cd -= dt;
@@ -323,8 +340,9 @@ export function createGameplay(ctx) {
     }
     if (d.tool === 'dynamite') { updateDynamiteLight(it, h); return; }
     if (!d.tips) return;
-    for (let i = 0; i < d.tips.length; i++) {
-      v1.set(d.tips[i][0], d.tips[i][1], d.tips[i][2]).multiplyScalar(d.scale).applyQuaternion(it.mesh.quaternion).add(it.pos);
+    const pts = d.tool === 'chainsaw' ? SAW_PTS : d.tips;
+    for (let i = 0; i < pts.length; i++) {
+      v1.set(pts[i][0], pts[i][1], pts[i][2]).multiplyScalar(d.scale).applyQuaternion(it.mesh.quaternion).add(it.pos);
       if (!it.tipPrev[i]) it.tipPrev[i] = new THREE.Vector3();
       const prev = it.tipPrev[i];
       const speed = it.hasTipPrev ? v1.distanceTo(prev) / Math.max(dt, 1e-4) : 0;
@@ -348,13 +366,16 @@ export function createGameplay(ctx) {
         // манекены
         outer: for (const dm of dummies) {
           for (const t of bodyTargets(dm)) {
-            if (v1.distanceTo(t.c) > t.r) continue;
+            if (v1.distanceTo(t.c) > t.r + (sawing ? 0.05 : 0)) continue;
             const dir = v2.copy(tipVel.lengthSq() > 0 ? tipVel : v3.set(0, 0.3, 0)).clone();
             if (d.tool === 'axe' || sawing) {
-              if (t.part === 'body') { dm.ragdoll = true; dm.downTimer = 2; dm.vel.addScaledVector(dir, 2); ctx.spawnBloodBurst(v1, dir, 10); }
+              if (t.part === 'body') {
+                dm.ragdoll = true; dm.downTimer = 2; dm.vel.addScaledVector(dir, 1.5); ctx.spawnBloodBurst(v1, dir, 10);
+                if (sawing) { dm.sawT = (dm.sawT || 0) + 0.12; if (dm.sawT > 0.5) safeKillDummy(dm, dir); }
+              }
               else ctx.severPart(dm, t.part, dir, 3);
               playSound(sawing ? 'grind' : 'hit', 0.4); haptic(h, 0.8, 70);
-              it.cd = sawing ? 0.22 : 0.45;
+              it.cd = sawing ? 0.1 : 0.45;
             } else if (d.tool === 'pick' && speed > 2.5) {
               dm.ragdoll = true; dm.downTimer = 2; dm.vel.addScaledVector(dir, 2.5 + speed * 0.3); dm.vel.y += 0.4;
               ctx.spawnBloodBurst(v1, dir, 5);
@@ -369,6 +390,8 @@ export function createGameplay(ctx) {
     }
     it.hasTipPrev = true;
   }
+
+  function safeKillDummy(d, dir) { ctx.killDummy(d, dir); }
 
   /* ---- динамит ---- */
   function updateDynamiteLight(it, h) {
@@ -404,7 +427,7 @@ export function createGameplay(ctx) {
   function explode(it) {
     const pos = it.pos.clone();
     const h = it.held;
-    if (h >= 0) { pos.copy(hands[h].world); ctx.severHand(h, Y); }
+    if (h >= 0) { pos.copy(hands[h].world); safeSever(h, Y); }
     removeItem(it);
     flash(pos, 4);
     burst(pos, '#e8923a', 50, 6, null, 1.6, 4);
@@ -421,7 +444,7 @@ export function createGameplay(ctx) {
       const dir = v1.copy(headWorld).sub(pos).normalize(); dir.y = Math.max(dir.y, 0.3);
       V.addScaledVector(dir, (1 - dh / 5) * 11);
       for (const hh of [0, 1]) haptic(hh, 1, 150);
-      if (dh < 1.1) ctx.killPlayer(dir);
+      if (dh < 1.1) safeKill(dir);
     }
     for (const dep of S.deposits) if (dep.alive && dep.center.distanceTo(pos) < 2.8) breakDeposit(dep);
     for (const o of S.items) {
@@ -432,35 +455,83 @@ export function createGameplay(ctx) {
     }
   }
 
-  /* ---- физика свободных предметов ---- */
+  /* ---- физика свободных предметов: твёрдое тело из сфер по форме модели ---- */
+  const _n = new THREE.Vector3(), _r = new THREE.Vector3(), _vp = new THREE.Vector3(), _c = new THREE.Vector3(), _w = new THREE.Vector3(), _corr = new THREE.Vector3();
   function stepFree(it, dt) {
     if (it.sleep > 0.6) {
-      // будим, если рука рядом
-      for (const H of hands) if (H.tracked && H.world.distanceTo(it.pos) < 0.5) { it.sleep = 0; break; }
+      for (const H of hands) if (H.tracked && H.world.distanceTo(it.pos) < 0.9) { it.sleep = 0; break; }
       if (it.sleep > 0.6) return;
     }
-    it.vel.y -= 9.8 * dt;
-    it.pos.addScaledVector(it.vel, dt);
-    const p = [it.pos.x, it.pos.y, it.pos.z];
-    let hit = false;
-    if (world.resolveSphere(p, it.radius, 2)) {
-      hit = true;
-      const n = world.lastNormal;
-      const vn = it.vel.x * n[0] + it.vel.y * n[1] + it.vel.z * n[2];
-      if (vn < 0) {
-        it.vel.x -= n[0] * vn * 1.28; it.vel.y -= n[1] * vn * 1.28; it.vel.z -= n[2] * vn * 1.28;
-        if (vn < -2.2) playSound('thud', 0.12);
+    const sub = 2, h = dt / sub, G = ctx.CFG.GRAVITY;
+    let touching = false, impact = 0;
+    for (let st = 0; st < sub; st++) {
+      it.vel.y -= G * h;
+      it.pos.addScaledVector(it.vel, h);
+      const w = it.spin.length();
+      if (w > 1e-4) { q1.setFromAxisAngle(v1.copy(it.spin).normalize(), Math.min(w, 30) * h); it.mesh.quaternion.premultiply(q1).normalize(); }
+      _corr.set(0, 0, 0); let nc = 0;
+      for (const sp of it.shape) {
+        _r.set(sp[0], sp[1], sp[2]).applyQuaternion(it.mesh.quaternion);
+        _w.copy(it.pos).add(_r);
+        const p = [_w.x, _w.y, _w.z];
+        if (!world.resolveSphere(p, sp[3], 2)) continue;
+        _corr.x += p[0] - _w.x; _corr.y += p[1] - _w.y; _corr.z += p[2] - _w.z; nc++;
+        _n.set(world.lastNormal[0], world.lastNormal[1], world.lastNormal[2]);
+        _vp.crossVectors(it.spin, _r).add(it.vel);
+        const vn = _vp.dot(_n);
+        if (vn < 0) {
+          _c.crossVectors(_r, _n);
+          const j = -(1 + it.rest) * vn / (it.invM + _c.lengthSq() * it.invI);
+          it.vel.addScaledVector(_n, j * it.invM);
+          it.spin.addScaledVector(_c, j * it.invI);
+          _vp.crossVectors(it.spin, _r).add(it.vel);
+          _vp.addScaledVector(_n, -_vp.dot(_n));
+          const vt = _vp.length();
+          if (vt > 1e-4) {
+            _vp.divideScalar(vt); _c.crossVectors(_r, _vp);
+            const jt = Math.min(vt / (it.invM + _c.lengthSq() * it.invI), 0.7 * j);
+            it.vel.addScaledVector(_vp, -jt * it.invM);
+            it.spin.addScaledVector(_c, -jt * it.invI);
+          }
+          impact = Math.max(impact, -vn);
+        }
+        touching = true;
       }
-      const f = Math.exp(-4 * dt); it.vel.x *= f; it.vel.z *= f;
-      it.pos.set(p[0], p[1], p[2]);
-      // катится
-      it.spin.set(-n[2] * 0 + it.vel.z / it.radius * 0.4, it.spin.y * 0.9, -it.vel.x / it.radius * 0.4);
+      if (nc) it.pos.addScaledVector(_corr, 1 / Math.sqrt(nc));
     }
-    const w = it.spin.length();
-    if (w > 0.01) { q1.setFromAxisAngle(v1.copy(it.spin).normalize(), w * dt); it.mesh.quaternion.premultiply(q1); }
-    if (!hit) it.spin.multiplyScalar(Math.exp(-0.3 * dt));
-    if (hit && it.vel.lengthSq() < 0.01) it.sleep += dt; else it.sleep = 0;
+    if (touching) {
+      const f = Math.exp(-1.2 * dt); it.vel.x *= f; it.vel.z *= f;
+      it.spin.multiplyScalar(Math.exp(-2.2 * dt));
+      if (impact > 2.5) playSound('thud', Math.min(0.25, impact * 0.03));
+    } else it.spin.multiplyScalar(Math.exp(-0.15 * dt));
+    if (touching && it.vel.lengthSq() < 0.015 && it.spin.lengthSq() < 0.2) it.sleep += dt; else it.sleep = 0;
     if (it.pos.y < -60) removeItem(it);
+  }
+
+  // руки толкают свободные предметы
+  function handsPush(it) {
+    for (let h = 0; h < 2; h++) {
+      const H = hands[h];
+      if (!H.tracked || H.item || H.squeeze > 0.3 || H.itemGrabbing) continue;   // тянется схватить: не отпихиваем
+      for (const sp of it.shape) {
+        _r.set(sp[0], sp[1], sp[2]).applyQuaternion(it.mesh.quaternion);
+        _w.copy(it.pos).add(_r);
+        _n.copy(_w).sub(H.world);
+        const dist = _n.length();
+        if (dist < sp[3] + 0.06 && dist > 1e-4) {
+          _n.divideScalar(dist);
+          const rel = H.vel.dot(_n);
+          if (rel > 0.2) {
+            it.sleep = 0;
+            it.vel.addScaledVector(_n, Math.min(rel, 8) * 0.9);
+            _c.crossVectors(_r, _n);
+            it.spin.addScaledVector(_c, Math.min(rel, 8) * 0.8);
+            haptic(h, 0.2, 20);
+          }
+          it.pos.addScaledVector(_n, (sp[3] + 0.06 - dist) * 0.5);
+        }
+      }
+    }
   }
 
   /* ---- рюкзак ---- */
@@ -474,17 +545,18 @@ export function createGameplay(ctx) {
       it.mesh.quaternion.setFromAxisAngle(Y, it.wornYaw);
       it.vel.set(0, 0, 0);
     }
-    // высыпание при переворачивании
+    // высыпание как из стакана: только когда горловина смотрит ниже горизонта
     if (!it.worn && it.contents.length) {
       v1.set(0, 1, 0).applyQuaternion(it.mesh.quaternion);
       it.spillT -= dt;
-      if (v1.y < 0.3 && it.spillT <= 0) {
-        it.spillT = 0.07;
+      const tilt = -v1.y;
+      if (tilt > 0.12 && it.spillT <= 0) {
+        it.spillT = Math.max(0.05, 0.3 - tilt * 0.25);
         const c = it.contents.pop();
         const m = mouthWorld(it, v2).clone();
         const o = makeItem('ore', 'ore', m, { ore: c.ore, size: c.size });
-        o.vel.set(rand(-0.3, 0.3), -1 - Math.random(), rand(-0.3, 0.3));
-        o.hold = 0; o.pickGrace = 0.5;
+        o.vel.copy(it.vel).addScaledVector(v1, 0.9);
+        o.pickGrace = 0.6;
         playSound('pop', 0.08);
       }
     }
@@ -554,15 +626,19 @@ export function createGameplay(ctx) {
 
   function updateHeld(it) {
     const H = hands[it.held];
-    if (!H || !H.tracked) { if (H) { H.item = null; } it.held = -1; return; }
-    if (it.natural) {
-      it.pos.copy(it.holdOff).applyQuaternion(H.quat).add(H.world);
-      it.mesh.quaternion.copy(H.quat).multiply(it.holdQ);
-    } else {
-      it.mesh.quaternion.copy(H.quat).multiply(it.holdQ);
-      v1.set(it.def.grip[0], it.def.grip[1], it.def.grip[2]).multiplyScalar(it.def.scale).applyQuaternion(it.mesh.quaternion);
-      it.pos.copy(H.world).sub(v1);
-    }
+    if (!H || !H.tracked) { if (H) { H.item = null; H.extra = null; } it.held = -1; return; }
+    it.pos.copy(it.holdOff).applyQuaternion(H.quat).add(H.world);
+    it.mesh.quaternion.copy(H.quat).multiply(it.holdQ);
+    // форма предмета как продолжение руки: физика игрока толкается ею от мира
+    if (it.kind === 'tool' && it.key !== 'backpack') {
+      if (!H.extra || H.extra.length !== it.shape.length) H.extra = it.shape.map(() => [0, 0, 0, 0]);
+      for (let i = 0; i < it.shape.length; i++) {
+        const c = it.shape[i];
+        v1.set(c[0], c[1], c[2]).applyQuaternion(it.mesh.quaternion).add(it.pos).sub(H.world);
+        const e = H.extra[i];
+        e[0] = v1.x; e[1] = v1.y; e[2] = v1.z; e[3] = c[3];
+      }
+    } else H.extra = null;
   }
 
   /* ================================================================ */
@@ -706,9 +782,9 @@ export function createGameplay(ctx) {
     const dir = v1.set(-door.move[0], -door.move[1], -door.move[2]).normalize().clone();
     for (let h = 0; h < 2; h++) {
       const H = hands[h];
-      if (H.tracked && H.severedT <= 0 && colliderOverlap(c, H.world.x, H.world.y, H.world.z, 0.08)) ctx.severHand(h, dir);
+      if (H.tracked && H.severedT <= 0 && colliderOverlap(c, H.world.x, H.world.y, H.world.z, 0.08)) safeSever(h, dir);
     }
-    if (colliderOverlap(c, headWorld.x, headWorld.y, headWorld.z, 0.15) || colliderOverlap(c, headWorld.x, headWorld.y - 0.5, headWorld.z, 0.2)) ctx.killPlayer(dir);
+    if (colliderOverlap(c, headWorld.x, headWorld.y, headWorld.z, 0.15) || colliderOverlap(c, headWorld.x, headWorld.y - 0.5, headWorld.z, 0.2)) safeKill(dir);
     for (const d of dummies.slice()) {
       const body = d.pos.clone(); body.y -= 0.4;
       if (colliderOverlap(c, body.x, body.y, body.z, 0.2)) { ctx.killDummy(d, dir); continue; }
@@ -735,44 +811,67 @@ export function createGameplay(ctx) {
   /* ================================================================ */
   /* Меню владельца                                                    */
   /* ================================================================ */
-  const TABS = ['Манекены', 'Предметы', 'Игрок', 'Мир'];
+  const TABS = ['Манекены', 'Предметы', 'Игрок', 'Мир', 'Экономика'];
   const SPAWN_LIST = [
     ...SPAWNABLE_ITEMS.map((k) => ({ label: ITEM_DEFS[k].name, make: (pos) => makeItem('tool', k, pos) })),
     ...ORE_TYPES.flatMap((t) => ORE_SIZES[t].map((s) => ({ label: ORE_NAMES[t] + ', ' + SIZE_NAMES[s], make: (pos) => makeItem('ore', 'ore', pos, { ore: t, size: s }) }))),
   ];
+  const applyTuning = () => {
+    ctx.CFG.GRAVITY = 9.8 * O.grav;
+    ctx.CFG.PUSH_MAX_SPEED = 13 * O.speed; ctx.CFG.MAX_SPEED = 18 * O.speed; ctx.CFG.LAUNCH_MULT = 1.3 * O.speed;
+  };
+  const fixed = (v, d = 1) => v.toFixed(d);
 
-  const menu = new UIPanel(740, 700, 1900, (p) => {
-    p.btn(20, 20, 90, 70, '<', () => { O.tab = (O.tab + TABS.length - 1) % TABS.length; p.dirty = true; if (O.tab === 3) refreshMaps(); });
-    p.btn(630, 20, 90, 70, '>', () => { O.tab = (O.tab + 1) % TABS.length; p.dirty = true; if (O.tab === 3) refreshMaps(); });
+  const menu = new UIPanel(740, 760, 1900, (p) => {
+    const setTab = (d) => { O.tab = (O.tab + d + TABS.length) % TABS.length; p.dirty = true; if (O.tab === 3) refreshMaps(); };
+    p.btn(20, 20, 90, 70, '<', () => setTab(-1));
+    p.btn(630, 20, 90, 70, '>', () => setTab(1));
     p.text(TABS[O.tab], 370, 56, 38, '#eef0f2', 'center', true);
     p.text((O.tab + 1) + ' / ' + TABS.length, 370, 98, 20, THEME.dim, 'center');
-    const row = (i) => 120 + i * 100;
-    const wide = (i, label, fn, o) => p.btn(20, row(i), 700, 84, label, fn, o);
+    const row = (i) => 112 + i * 92;
+    const wide = (i, label, fn, o) => p.btn(20, row(i), 700, 78, label, fn, o);
+    const pair = (i, l1, f1, l2, f2) => { p.btn(20, row(i), 340, 78, l1, f1); p.btn(380, row(i), 340, 78, l2, f2); };
+    const tog = (i, label, on, fn) => wide(i, label + ': ' + (on ? 'вкл' : 'выкл'), () => { fn(); p.dirty = true; }, { on, toggle: true });
     const spinner = (i, label, value, minus, plus) => {
-      p.btn(20, row(i), 90, 84, '-', minus);
-      p.btn(630, row(i), 90, 84, '+', plus);
-      p.text(label, 370, row(i) + 26, 24, '#b8bec5', 'center');
-      p.text(value, 370, row(i) + 60, 32, '#eef0f2', 'center', true);
+      p.btn(20, row(i), 90, 78, '-', () => { minus(); p.dirty = true; });
+      p.btn(630, row(i), 90, 78, '+', () => { plus(); p.dirty = true; });
+      p.text(label, 370, row(i) + 22, 22, '#b8bec5', 'center');
+      p.text(value, 370, row(i) + 55, 30, '#eef0f2', 'center', true);
     };
     if (O.tab === 0) {
       wide(0, 'Создать манекена', () => spawnDummyFront());
-      wide(1, 'Пушка манекенов: ' + (O.gun === 'dummy' ? 'вкл' : 'выкл'), () => { O.gun = O.gun === 'dummy' ? null : 'dummy'; p.dirty = true; }, { on: O.gun === 'dummy', toggle: true });
-      wide(2, 'Убить всех манекенов', () => dummies.slice().forEach((d) => ctx.killDummy(d, Y)));
+      wide(1, 'Создать 5 манекенов', () => { for (let i = 0; i < 5; i++) { const f = bodyFwd(v4); const a = (i - 2) * 0.7; ctx.spawnDummyAt(v3.set(headWorld.x + f.x * 2 + f.z * a, headWorld.y - 0.2, headWorld.z + f.z * 2 - f.x * a).clone()); } });
+      tog(2, 'Пушка манекенов', O.gun === 'dummy', () => { O.gun = O.gun === 'dummy' ? null : 'dummy'; });
+      wide(3, 'Убить всех манекенов', () => dummies.slice().forEach((d) => ctx.killDummy(d, Y)));
+      wide(4, 'Убрать всех манекенов', () => ctx.clearDummies());
     } else if (O.tab === 1) {
-      spinner(0, 'Предмет', SPAWN_LIST[O.itemIdx].label, () => { O.itemIdx = (O.itemIdx + SPAWN_LIST.length - 1) % SPAWN_LIST.length; p.dirty = true; }, () => { O.itemIdx = (O.itemIdx + 1) % SPAWN_LIST.length; p.dirty = true; });
+      spinner(0, 'Предмет', SPAWN_LIST[O.itemIdx].label, () => { O.itemIdx = (O.itemIdx + SPAWN_LIST.length - 1) % SPAWN_LIST.length; }, () => { O.itemIdx = (O.itemIdx + 1) % SPAWN_LIST.length; });
       wide(1, 'Создать предмет', () => spawnItemFront());
-      wide(2, 'Пушка предметов: ' + (O.gun === 'item' ? 'вкл' : 'выкл'), () => { O.gun = O.gun === 'item' ? null : 'item'; p.dirty = true; }, { on: O.gun === 'item', toggle: true });
+      tog(2, 'Пушка предметов', O.gun === 'item', () => { O.gun = O.gun === 'item' ? null : 'item'; });
+      wide(3, 'Динамит с зажжённым фитилём', () => { const it = ITEM_DEFS.dynamite && makeItem('tool', 'dynamite', spawnPointFront(1).add(new THREE.Vector3(0, 0.4, 0))); lightDynamite(it); });
+      wide(4, 'Убрать все предметы', () => { for (const it of S.items.slice()) if (it.held < 0 && !it.worn) removeItem(it); });
     } else if (O.tab === 2) {
-      spinner(0, 'Размер', ctx.getScale().toFixed(2) + 'x', () => { ctx.setScale(Math.max(0.2, +(ctx.getScale() * 0.8).toFixed(3))); p.dirty = true; }, () => { ctx.setScale(Math.min(5, +(ctx.getScale() * 1.25).toFixed(3))); p.dirty = true; });
-      wide(1, 'Полёт (триггер): ' + (O.fly ? 'вкл' : 'выкл'), () => { O.fly = !O.fly; p.dirty = true; }, { on: O.fly, toggle: true });
-      spinner(2, 'Скорость полёта', O.flySpeed.toFixed(1) + ' м/с', () => { O.flySpeed = Math.max(1, O.flySpeed - 1); p.dirty = true; }, () => { O.flySpeed = Math.min(25, O.flySpeed + 1); p.dirty = true; });
-      wide(3, 'Сбросить размер', () => { ctx.setScale(1); p.dirty = true; });
-    } else {
+      spinner(0, 'Размер', ctx.getScale().toFixed(2) + 'x', () => ctx.setScale(Math.max(0.2, +(ctx.getScale() * 0.8).toFixed(3))), () => ctx.setScale(Math.min(5, +(ctx.getScale() * 1.25).toFixed(3))));
+      tog(1, 'Полёт (триггер)', O.fly, () => { O.fly = !O.fly; });
+      spinner(2, 'Скорость полёта', fixed(O.flySpeed) + ' м/с', () => { O.flySpeed = Math.max(1, O.flySpeed - 1); }, () => { O.flySpeed = Math.min(40, O.flySpeed + 1); });
+      spinner(3, 'Гравитация', fixed(O.grav, 2) + 'x', () => { O.grav = Math.max(0, +(O.grav - 0.1).toFixed(2)); applyTuning(); }, () => { O.grav = Math.min(3, +(O.grav + 0.1).toFixed(2)); applyTuning(); });
+      spinner(4, 'Скорость разгона', fixed(O.speed, 2) + 'x', () => { O.speed = Math.max(0.3, +(O.speed - 0.1).toFixed(2)); applyTuning(); }, () => { O.speed = Math.min(4, +(O.speed + 0.1).toFixed(2)); applyTuning(); });
+      tog(5, 'Бессмертие', O.god, () => { O.god = !O.god; });
+      wide(6, 'Сбросить всё к норме', () => { ctx.setScale(1); O.grav = 1; O.speed = 1; O.fly = false; O.god = false; applyTuning(); });
+    } else if (O.tab === 3) {
       const m = O.maps[O.mapIdx];
-      spinner(0, 'Карта', m ? m.name : '...', () => { if (O.maps.length) { O.mapIdx = (O.mapIdx + O.maps.length - 1) % O.maps.length; p.dirty = true; } }, () => { if (O.maps.length) { O.mapIdx = (O.mapIdx + 1) % O.maps.length; p.dirty = true; } });
+      spinner(0, 'Карта', m ? m.name : '...', () => { if (O.maps.length) O.mapIdx = (O.mapIdx + O.maps.length - 1) % O.maps.length; }, () => { if (O.maps.length) O.mapIdx = (O.mapIdx + 1) % O.maps.length; });
       wide(1, 'Телепорт на карту', () => { if (m) { O.open = false; ctx.loadMap(m.id); } }, { disabled: !m });
       wide(2, 'Очистить карту (кровь, части)', () => clearMapDebris());
       wide(3, 'Вернуться в лобби', () => { O.open = false; ctx.Store.lobbyId().then((id) => id && ctx.loadMap(id)); });
+      wide(4, 'Восстановить все залежи', () => { for (const d of S.deposits) { d.alive = true; d.hits = 0; if (d.model) { d.model.visible = true; d.model.userData.setStage(0); } } });
+      wide(5, 'Респавн на точке', () => { O.open = false; ctx.respawn(); });
+    } else {
+      p.text('Монеты: ' + S.coins, 370, row(0) + 39, 36, '#d9b45a', 'center', true);
+      pair(1, '+100', () => { S.coins += 100; saveCoins(); p.dirty = true; }, '+1000', () => { S.coins += 1000; saveCoins(); p.dirty = true; });
+      pair(2, '+10 000', () => { S.coins += 10000; saveCoins(); p.dirty = true; }, 'Обнулить', () => { S.coins = 0; saveCoins(); p.dirty = true; });
+      tog(3, 'Мгновенная добыча', O.instant, () => { O.instant = !O.instant; });
+      wide(4, 'Починить отрубленные руки', () => { for (const H of hands) H.severedT = 0; });
     }
   });
   menu.group.visible = false;
@@ -830,16 +929,18 @@ export function createGameplay(ctx) {
     }
   }
 
+  // Меню как предмет: жёстко закреплено на кисти левой руки и вращается вместе с ней
+  const mBasis = new THREE.Matrix4(), mX = new THREE.Vector3(1, 0, 0), mY = new THREE.Vector3(0, 0, -1), mZ = new THREE.Vector3(0, 1, 0), mQ = new THREE.Quaternion();
   function updateMenu(dt, tips) {
     menu.group.visible = O.open;
     if (!O.open) return;
     const H = hands[0];
-    if (!H.tracked) { menu.group.visible = false; return; }
-    // панель над левой рукой, лицом к игроку
-    v1.copy(H.world); v1.y += 0.2;
-    menu.group.position.lerp(v1, Math.min(1, dt * 14));
-    menu.group.scale.setScalar(Math.max(0.25, ctx.getScale()) * 1);
-    menu.group.lookAt(headWorld);
+    if (!H.tracked || H.severedT > 0) { menu.group.visible = false; return; }
+    mBasis.makeBasis(mX, mY, mZ);
+    mQ.setFromRotationMatrix(mBasis);
+    menu.group.quaternion.copy(H.quat).multiply(mQ);
+    menu.group.position.set(0, 0.1, -0.1).applyQuaternion(H.quat).add(H.world);
+    menu.group.scale.setScalar(Math.max(0.3, ctx.getScale()));
     menu.update(tips.filter((t) => t.h === 1).map((t) => t.p));
   }
 
@@ -896,7 +997,7 @@ export function createGameplay(ctx) {
       if (it.held >= 0) {
         updateHeld(it);
         if (it.def && it.held >= 0) updateTool(it, dt);
-      } else if (!it.worn) stepFree(it, dt);
+      } else if (!it.worn) { handsPush(it); stepFree(it, dt); }
       if (it.key === 'backpack') updatePack(it, dt);
       if (it.key === 'dynamite') updateDynamite(it, dt);
       if (it.dead) continue;

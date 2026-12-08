@@ -63,12 +63,12 @@ export class Mine {
     const tunnel = (p, q, rad) => {
       // ломаная с шумом, сегменты ~6 м
       const dx = q[0] - p[0], dz = q[2] - p[2], len = Math.hypot(dx, dz), n = Math.max(2, Math.round(len / 6));
-      let prev = [p[0], 1.8, p[2]];
+      let prev = [p[0], 1.3, p[2]];
       for (let i = 1; i <= n; i++) {
         const t = i / n;
-        const cur = [p[0] + dx * t + (i < n ? J(2.5) : 0), 1.7 + J(0.5) + Math.sin(t * Math.PI) * 0.4, p[2] + dz * t + (i < n ? J(2.5) : 0)];
+        const cur = [p[0] + dx * t + (i < n ? J(2) : 0), 1.3 + J(0.25) + Math.sin(t * Math.PI) * 0.3, p[2] + dz * t + (i < n ? J(2) : 0)];
         if (i === n) { cur[0] = q[0]; cur[2] = q[2]; }
-        this.caps.push({ a: prev, b: cur, r: rad * (0.85 + r() * 0.3) });
+        this.caps.push({ a: prev, b: cur, r: rad * (1.15 + r() * 0.2) });
         prev = cur;
       }
     };
@@ -100,7 +100,7 @@ export class Mine {
   }
 
   /* ---------------- поле ---------------- */
-  floorY(x, z) { return 0.18 * vnoise(x * 0.35, 0, z * 0.35, this.seed + 5); }
+  floorY(x, z) { return 0.04 * vnoise(x * 0.25, 0, z * 0.25, this.seed + 5); }
 
   f(x, y, z) {
     let m = -1e9, acc = 0, any = false;
@@ -119,12 +119,12 @@ export class Mine {
       else { const h = clamp(0.5 + 0.5 * (v - m) / k, 0, 1); m = m * (1 - h) + v * h + k * h * (1 - h); }   // гладкий max
     }
     if (!any) return -3;
-    const rough = vnoise(x * 0.55, y * 0.55, z * 0.55, this.seed) * 0.35 + vnoise(x * 1.4, y * 1.4, z * 1.4, this.seed + 9) * 0.12;
+    const rough = vnoise(x * 0.3, y * 0.3, z * 0.3, this.seed) * 0.2 + vnoise(x * 0.9, y * 0.9, z * 0.9, this.seed + 9) * 0.05;
     m += rough;
-    // плоский пол с мелкой неровностью, скруглённый стык
-    const fl = (y - this.floorY(x, z) + 0.17) * 1.2;
-    const h = clamp(0.5 - 0.5 * (fl - m) / 0.5, 0, 1);
-    return m * (1 - h) + fl * h - 0.5 * h * (1 - h) * 0.5;
+    // плоский пол (без шума) и скруглённый стык со стенами: гладкий min
+    const fl = y - this.floorY(x, z);
+    const kf = 0.4, h = clamp(0.5 + 0.5 * (m - fl) / kf, 0, 1);
+    return m * (1 - h) + fl * h - kf * h * (1 - h);
   }
 
   grad(x, y, z, out) {

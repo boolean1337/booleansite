@@ -18,7 +18,7 @@ const CFG = {
   PUSH_HISTORY: 8,
   PUSH_LIMIT: 0.4,
   PUSH_MAX_SPEED: 13,
-  HAND_REACH: 1.5,
+  HAND_REACH: 1.25,
   VR: { drop: 0.55, bodyR: 0.12, eye: 1.6 },       // тело под головой
   DESK: { drop: 1.05, bodyR: 0.2, eye: 1.7 },
   MAX_DUMMIES: 8,
@@ -258,7 +258,7 @@ function physics(dt) {
       const sweepNormal = hit ? world.lastNormal.slice() : null;
       const sweepSurface = hit && world.lastCollider ? world.lastCollider.surface : 'normal';
       const endpoint = target.slice();
-      const endpointTouch = world.resolveSphere(endpoint, (CFG.HAND_R + (was ? 0.03 : 0.004)) * S);
+      const endpointTouch = world.resolveSphere(endpoint, (CFG.HAND_R + 0.01) * S);
       const endpointNormal = endpointTouch ? world.lastNormal.slice() : null;
       const endpointSurface = endpointTouch && world.lastCollider ? world.lastCollider.surface : 'normal';
       if (endpointTouch) {
@@ -274,7 +274,9 @@ function physics(dt) {
         let dy = was ? H.last[1] - target[1] : anchor[1] - target[1];
         let dz = was ? H.last[2] - target[2] : anchor[2] - target[2];
         const moved = dx * dx + dy * dy + dz * dz > 1e-9;
-        if (was && dx * dx + dy * dy + dz * dz < 2.5e-6) { dx = 0; dy = 0; dz = 0; }   // мёртвая зона: дрожь руки на месте не двигает тело
+        // рука почти неподвижна относительно тела: она ничего не толкает (нет залипания и дрожи)
+        const still = H.hasPrev && H.local.distanceTo(H.prevLocal) / Math.max(dt, 1e-4) < 0.3 * S;
+        if (was && still) { dx = 0; dy = 0; dz = 0; }
         if (H.surface === 'slippery') {
           const dn = dx * H.normal.x + dy * H.normal.y + dz * H.normal.z;
           dx = H.normal.x * dn; dy = H.normal.y * dn; dz = H.normal.z * dn;
@@ -287,7 +289,7 @@ function physics(dt) {
           .add(P)
           .add(headL);
         const reach = Math.hypot(shoulder.x - anchor[0], shoulder.y - anchor[1], shoulder.z - anchor[2]);
-        H.contact = endpointTouch && reach <= CFG.HAND_REACH && (H.surface !== 'slippery' || moved);
+        H.contact = endpointTouch && reach <= CFG.HAND_REACH && (H.surface !== 'slippery' || moved) && !(was && still);
         if (H.contact) anyContact = true;
         if (!was && (hit || endpointTouch) && S_time - (H.hapT || -9) > 0.15) { haptic(h, 0.35, 30); H.hapT = S_time; }
       } else {
@@ -296,6 +298,20 @@ function physics(dt) {
       H.last = out.slice();
       H.prevLocal.copy(H.local);
       H.hasPrev = true;
+    }
+  }
+
+  // предмет в руке толкается от мира как продолжение руки
+  let itemTouch = false;
+  for (const H of hands) {
+    if (!inXR || !H.tracked || !H.extra || !H.extra.length) continue;
+    for (const e of H.extra) {
+      const p = [P.x + H.local.x + e[0], P.y + H.local.y + e[1], P.z + H.local.z + e[2]];
+      const p0 = p.slice();
+      if (world.resolveSphere(p, e[3])) {
+        P.x += p[0] - p0[0]; P.y += p[1] - p0[1]; P.z += p[2] - p0[2];
+        itemTouch = true;
+      }
     }
   }
 
@@ -330,7 +346,7 @@ function physics(dt) {
     if (V.length() > CFG.MAX_SPEED) V.setLength(CFG.MAX_SPEED);
     P.addScaledVector(V, dt);
   }
-  hadContact = anyContact;
+  hadContact = anyContact || itemTouch;
 
   // ПК: ходьба
   let grounded = false;
@@ -409,7 +425,7 @@ function applySpawn() {
   P.set(s.pos[0] - hl.x, s.pos[1] + 1.1 - hl.y, s.pos[2] - hl.z);
   V.set(0, 0, 0);
   if (!inXR) { mouse.yaw = (s.rot[1] || 0) * Math.PI / 180; mouse.pitch = 0; }
-  hands.forEach((H) => { H.last = null; H.hasPrev = false; H.contact = false; });
+  hands.forEach((H) => { H.last = null; H.hasPrev = false; H.contact = false; H.extra = null; });
   pushHistory.forEach((v) => v.set(0, 0, 0));
   pushAverage.set(0, 0, 0);
   pushIndex = 0;
