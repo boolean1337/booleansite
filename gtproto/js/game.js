@@ -2,23 +2,25 @@ import * as THREE from 'three';
 import { Store, playSound, buildBlock, buildButton, buildGuiPanel, getTexture } from './common.js';
 import { World } from './world.js';
 import { Avatar, buildArmPiece, buildHeadPiece } from './avatar.js';
+import { Mine } from './mine.js';
+import { createGameplay } from './gameplay.js';
 
 /* ================================================================== */
 /* Настройки (можно крутить)                                          */
 /* ================================================================== */
 const CFG = {
-  HAND_R: 0.065,        // радиус сферы-ладони
-  HEAD_R: 0.14,
+  HAND_R: 0.045,        // радиус сферы-ладони
+  HEAD_R: 0.11,
   GRAVITY: 9.8,
-  MAX_SPEED: 9.5,
+  MAX_SPEED: 18,
   DRAG: 0.12,           // сопротивление воздуха в полёте
-  LAUNCH_MULT: 1.1,
+  LAUNCH_MULT: 1.3,
   PUSH_HISTORY: 8,
   PUSH_LIMIT: 0.4,
-  PUSH_MAX_SPEED: 6.5,
-  HAND_REACH: 1.1,
-  VR: { drop: 0.5, bodyR: 0.18, eye: 1.6 },       // тело под головой
-  DESK: { drop: 1.05, bodyR: 0.24, eye: 1.7 },
+  PUSH_MAX_SPEED: 13,
+  HAND_REACH: 1.5,
+  VR: { drop: 0.55, bodyR: 0.12, eye: 1.6 },       // тело под головой
+  DESK: { drop: 1.05, bodyR: 0.2, eye: 1.7 },
   MAX_DUMMIES: 8,
   MAX_PIECES: 24,
 };
@@ -62,10 +64,14 @@ let spawnName = null;
 let currentMap = null;
 let spawns = [], dummySpawns = [];
 let buttons = [], guis = [];
+const nodeById = new Map();
 const byName = new Map();            // имя -> [{kind,o,node}]
 const dummies = [], pieces = [];
 let skyMesh = null, lights = [];
 let hadContact = false;
+let playerScale = 1;
+const headWorld = new THREE.Vector3();
+let gp = null;       // геймплей (предметы, шахта, меню)
 const pushHistory = Array.from({ length: CFG.PUSH_HISTORY }, () => new THREE.Vector3());
 const pushAverage = new THREE.Vector3();
 let pushIndex = 0;
@@ -76,7 +82,7 @@ const hands = [0, 1].map(() => ({
   tracked: false, local: new THREE.Vector3(), quat: new THREE.Quaternion(),
   world: new THREE.Vector3(), prevWorld: new THREE.Vector3(), vel: new THREE.Vector3(),
   last: null, contact: false, surface: 'normal', normal: new THREE.Vector3(0, 1, 0),
-  curl: [0, 0, 0], squeeze: 0, trigger: 0, fist: false, stick: false, source: null, grab: null, prevLocal: new THREE.Vector3(), hasPrev: false,
+  curl: [0, 0, 0], squeeze: 0, trigger: 0, btnA: false, btnB: false, item: null, severedT: 0, fist: false, stick: false, source: null, grab: null, prevLocal: new THREE.Vector3(), hasPrev: false,
 }));
 
 const avatar = new Avatar(THREE, { fur: '#8b9099', skin: '#d9a2a8' });
@@ -93,6 +99,30 @@ const grips = [0, 1].map((i) => {
   rig.add(g);
   return g;
 });
+
+const controllers = [0, 1].map((i) => {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('connected', (e) => { c.userData.hand = e.data.handedness === 'left' ? 0 : e.data.handedness === 'right' ? 1 : i; });
+  rig.add(c);
+  return c;
+});
+const _ao = new THREE.Vector3(), _aq = new THREE.Quaternion(), _as = new THREE.Vector3();
+// Луч прицела руки h: origin и dir (Vector3)
+function aimRay(h, origin, dir) {
+  if (inXR) {
+    const c = controllers.find((x) => x.userData.hand === h);
+    if (c) {
+      c.updateWorldMatrix(true, false);
+      c.matrixWorld.decompose(origin, _aq, _as);
+      dir.set(0, 0, -1).applyQuaternion(_aq);
+      return true;
+    }
+    return false;
+  }
+  origin.set(P.x + camera.position.x * playerScale, P.y + camera.position.y * playerScale, P.z + camera.position.z * playerScale);
+  dir.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  return true;
+}
 
 const keys = {};
 const mouse = { yaw: 0, pitch: 0, lmb: false, rmb: false, locked: false };
@@ -118,7 +148,7 @@ let deskPoke = [0, 0];
 
 function readInput(dt) {
   if (inXR) {
-    for (const H of hands) { H.tracked = false; H.fist = false; H.trigger = 0; }
+    for (const H of hands) { H.tracked = false; H.fist = false; H.trigger = 0; H.btnA = false; H.btnB = false; }
     for (let i = 0; i < 2; i++) {
       const g = grips[i], src = g.userData.source;
       if (!src || !src.gamepad) continue;
@@ -127,7 +157,7 @@ function readInput(dt) {
       H.source = src;
       H.tracked = g.visible;
       if (!g.visible) continue;
-      H.local.copy(g.position);
+      H.local.copy(g.position).multiplyScalar(playerScale);
       H.quat.copy(g.quaternion);
       const b = src.gamepad.buttons;
       const val = (k) => (b[k] ? (b[k].pressed ? Math.max(b[k].value, 1) : b[k].value) : 0);
@@ -142,6 +172,8 @@ function readInput(dt) {
       H.curl[1] += (trig - H.curl[1]) * k;
       H.curl[2] += (sq - H.curl[2]) * k;
       H.squeeze = sq;
+      H.btnA = !!(b[4] && b[4].pressed);
+      H.btnB = !!(b[5] && b[5].pressed);
       H.stick = !!(b[3] && b[3].pressed);
     }
   } else {
@@ -157,13 +189,14 @@ function readInput(dt) {
       H.trigger = p;
       H.fist = p > 0.65 && grab > 0.65;
       _v.set(s * 0.26 * (1 - p), -0.3 * (1 - p), -0.5 - 0.55 * p).applyQuaternion(_q);
-      H.local.copy(camera.position).add(_v);
+      H.local.copy(camera.position).add(_v).multiplyScalar(playerScale);
       H.quat.copy(_q);
       const c = p > 0.3 ? 0.05 : 0.35 + grab * 0.5;
       H.curl[0] += ((H.fist ? 1 : c) - H.curl[0]) * Math.min(1, dt * 16);
       H.curl[1] += ((H.fist ? 1 : c) - H.curl[1]) * Math.min(1, dt * 16);
       H.curl[2] += ((H.fist || grab ? 1 : c) - H.curl[2]) * Math.min(1, dt * 16);
       H.squeeze = grab;
+      H.btnA = h === 0 && !!keys.KeyX;
     }
   }
 }
@@ -182,6 +215,7 @@ function haptic(h, strength = 0.4, ms = 40) {
 /* Физика игрока                                                       */
 /* ================================================================== */
 const tmpP = [0, 0, 0];
+const _headL = new THREE.Vector3();
 
 function sweepHand(H, target, out) {
   // Двигаем сферу от прошлой позиции к цели шагами, чтобы не пролетать сквозь тонкие блоки.
@@ -193,15 +227,19 @@ function sweepHand(H, target, out) {
   let hit = false;
   for (let s = 1; s <= steps; s++) {
     p[0] += dx / steps; p[1] += dy / steps; p[2] += dz / steps;
-    if (world.resolveSphere(p, CFG.HAND_R)) hit = true;
+    if (world.resolveSphere(p, CFG.HAND_R * playerScale)) hit = true;
   }
   out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
   return hit;
 }
 
+let S_time = 0;
+const _eul = new THREE.Euler();
 function physics(dt) {
+  S_time += dt;
   const prof = inXR ? CFG.VR : CFG.DESK;
-  const headL = camera.position;
+  const headL = _headL.copy(camera.position).multiplyScalar(playerScale);
+  const S = playerScale;
 
   if (needSpawn) applySpawn();
 
@@ -220,7 +258,7 @@ function physics(dt) {
       const sweepNormal = hit ? world.lastNormal.slice() : null;
       const sweepSurface = hit && world.lastCollider ? world.lastCollider.surface : 'normal';
       const endpoint = target.slice();
-      const endpointTouch = world.resolveSphere(endpoint, CFG.HAND_R + 0.012);
+      const endpointTouch = world.resolveSphere(endpoint, (CFG.HAND_R + (was ? 0.03 : 0.004)) * S);
       const endpointNormal = endpointTouch ? world.lastNormal.slice() : null;
       const endpointSurface = endpointTouch && world.lastCollider ? world.lastCollider.surface : 'normal';
       if (endpointTouch) {
@@ -236,6 +274,7 @@ function physics(dt) {
         let dy = was ? H.last[1] - target[1] : anchor[1] - target[1];
         let dz = was ? H.last[2] - target[2] : anchor[2] - target[2];
         const moved = dx * dx + dy * dy + dz * dz > 1e-9;
+        if (was && dx * dx + dy * dy + dz * dz < 2.5e-6) { dx = 0; dy = 0; dz = 0; }   // мёртвая зона: дрожь руки на месте не двигает тело
         if (H.surface === 'slippery') {
           const dn = dx * H.normal.x + dy * H.normal.y + dz * H.normal.z;
           dx = H.normal.x * dn; dy = H.normal.y * dn; dz = H.normal.z * dn;
@@ -244,13 +283,13 @@ function physics(dt) {
         }
         P.x += dx; P.y += dy; P.z += dz;
         const shoulder = _v.set(h === 0 ? -0.175 : 0.175, -0.21, 0)
-          .applyQuaternion(camera.quaternion)
+          .applyAxisAngle(ragdollAxis, _eul.setFromQuaternion(camera.quaternion, 'YXZ').y)
           .add(P)
           .add(headL);
         const reach = Math.hypot(shoulder.x - anchor[0], shoulder.y - anchor[1], shoulder.z - anchor[2]);
         H.contact = endpointTouch && reach <= CFG.HAND_REACH && (H.surface !== 'slippery' || moved);
         if (H.contact) anyContact = true;
-        if (!was && (hit || endpointTouch)) haptic(h, 0.35, 30);
+        if (!was && (hit || endpointTouch) && S_time - (H.hapT || -9) > 0.15) { haptic(h, 0.35, 30); H.hapT = S_time; }
       } else {
         H.contact = false;
       }
@@ -286,7 +325,7 @@ function physics(dt) {
       V.lerp(_v3, 0.45);
       if (V.length() > CFG.PUSH_MAX_SPEED) V.setLength(CFG.PUSH_MAX_SPEED);
     }
-    V.y -= CFG.GRAVITY * dt;
+    if (!(gp && gp.flying())) V.y -= CFG.GRAVITY * dt;
     V.multiplyScalar(1 - Math.min(1, CFG.DRAG * dt));
     if (V.length() > CFG.MAX_SPEED) V.setLength(CFG.MAX_SPEED);
     P.addScaledVector(V, dt);
@@ -313,12 +352,12 @@ function physics(dt) {
 
   // тело и голова
   const hp = [P.x + headL.x, P.y + headL.y, P.z + headL.z];
-  const bp = [hp[0], hp[1] - prof.drop, hp[2]];
+  const bp = [hp[0], hp[1] - prof.drop * S, hp[2]];
   const b0 = [bp[0], bp[1], bp[2]], h0 = [hp[0], hp[1], hp[2]];
-  let bodyHit = world.resolveSphere(bp, prof.bodyR);
+  let bodyHit = world.resolveSphere(bp, prof.bodyR * S);
   const bn = world.lastNormal.slice();
   const bs = world.lastCollider ? world.lastCollider.surface : 'normal';
-  const headHit = world.resolveSphere(hp, CFG.HEAD_R);
+  const headHit = world.resolveSphere(hp, CFG.HEAD_R * S);
   const hn = world.lastNormal.slice();
   if (bodyHit || headHit) {
     // смещение тела и головы применяем к ригу
@@ -349,12 +388,13 @@ function physics(dt) {
     const H = hands[h];
     H.prevWorld.copy(H.world);
     tmpP[0] = P.x + H.local.x; tmpP[1] = P.y + H.local.y; tmpP[2] = P.z + H.local.z;
-    if (inXR && H.tracked) { world.resolveSphere(tmpP, CFG.HAND_R); H.last = tmpP.slice(); }
+    if (inXR && H.tracked) { world.resolveSphere(tmpP, CFG.HAND_R * S); H.last = tmpP.slice(); }
     H.world.set(tmpP[0], tmpP[1], tmpP[2]);
     if (dt > 0) H.vel.lerp(_v3.copy(H.world).sub(H.prevWorld).divideScalar(dt), 0.5);
   }
 
   rig.position.copy(P);
+  rig.scale.setScalar(S);
 }
 let hadGround = false;
 
@@ -365,7 +405,7 @@ function applySpawn() {
   let list = spawns;
   if (spawnName) { const f = spawns.filter((s) => s.name === spawnName); if (f.length) list = f; }
   const s = list.length ? list[Math.floor(Math.random() * list.length)] : { pos: [0, 0.05, 0], rot: [0, 0, 0] };
-  const hl = camera.position.lengthSq() > 0.01 ? camera.position : _v.set(0, (inXR ? CFG.VR : CFG.DESK).eye, 0);
+  const hl = (camera.position.lengthSq() > 0.01 ? _v.copy(camera.position) : _v.set(0, (inXR ? CFG.VR : CFG.DESK).eye, 0)).multiplyScalar(playerScale);
   P.set(s.pos[0] - hl.x, s.pos[1] + 1.1 - hl.y, s.pos[2] - hl.z);
   V.set(0, 0, 0);
   if (!inXR) { mouse.yaw = (s.rot[1] || 0) * Math.PI / 180; mouse.pitch = 0; }
@@ -1018,6 +1058,93 @@ function clearDummies() {
   hands.forEach((H) => { H.grab = null; });
 }
 
+/* ---- помощники для геймплея: увечья, смерть, очистка ---- */
+const UP = new THREE.Vector3(0, 1, 0);
+function spawnDummyAt(pos) {
+  const head = headWorld;
+  const yaw = Math.atan2(-(head.x - pos.x), -(head.z - pos.z));
+  dummies.push(new Dummy(pos.clone(), yaw));
+  if (dummies.length > CFG.MAX_DUMMIES) dummies.shift().dispose();
+}
+
+function severPart(d, part, dir, kick = 2) {
+  const dv = dir && dir.lengthSq() > 1e-6 ? dir.clone().normalize() : UP.clone();
+  if (part === 'head') {
+    if (!d.hasHead) return null;
+    const hp = d.headPosition(new THREE.Vector3()).clone();
+    hands.forEach((H, i) => { if (H.grab && H.grab.ref === d && H.grab.part === 'head') releaseHandGrab(i); });
+    d.hasHead = false; d.headHeld = false;
+    const pc = new Piece('head', 0, hp, d.bodyQ);
+    pc.vel.copy(d.vel).addScaledVector(dv, kick);
+    pieces.push(pc);
+    createTearEffects(d, pc, 'head');
+    spawnBloodBurst(hp, dv, 18);
+    return pc;
+  }
+  if (part.startsWith('arm')) {
+    const a = +part[3];
+    if (!d.hasArm[a]) return null;
+    const st = d.hs[a];
+    hands.forEach((H, i) => { if (H.grab && H.grab.ref === d && H.grab.part === part) releaseHandGrab(i); });
+    const shoulder = d.av.arms[a].shoulderPos;
+    const direction = st.cur.clone().sub(shoulder);
+    if (direction.lengthSq() < 1e-6) direction.set(0, -1, 0);
+    direction.normalize();
+    const tearAt = shoulder.clone().addScaledVector(direction, 0.15);
+    const armQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+    d.hasArm[a] = false; st.held = false;
+    const pc = new Piece('arm', a, tearAt, armQuat);
+    pc.vel.copy(d.vel).addScaledVector(dv, kick);
+    pieces.push(pc);
+    createTearEffects(d, pc, 'arm', a);
+    spawnBloodBurst(tearAt, dv, 14);
+    return pc;
+  }
+  return null;
+}
+
+function killDummy(d, dir) {
+  const dv = dir && dir.lengthSq() > 1e-6 ? dir.clone().normalize() : UP.clone();
+  d.ragdoll = true; d.downTimer = 3;
+  severPart(d, 'head', dv, 2.5); severPart(d, 'arm0', dv, 2); severPart(d, 'arm1', dv, 2);
+  d.vel.addScaledVector(dv, 3);
+  spawnBloodBurst(d.pos, dv, 24);
+}
+
+function severHand(h, dir) {
+  const H = hands[h];
+  if (H.severedT > 0 || !H.tracked) return;
+  if (H.grab) releaseHandGrab(h);
+  if (gp) gp.dropHand(h);
+  const dv = dir && dir.lengthSq() > 1e-6 ? dir.clone().normalize() : UP.clone();
+  const pc = new Piece('arm', h, H.world.clone(), H.quat);
+  pc.vel.copy(H.vel).addScaledVector(dv, 1.5);
+  pieces.push(pc);
+  spawnBloodBurst(H.world, dv, 22);
+  playSound('pop', 0.4); haptic(h, 1, 120);
+  H.severedT = 20;
+}
+
+let dying = false;
+function killPlayer(dir) {
+  if (dying) return;
+  dying = true;
+  const dv = dir && dir.lengthSq() > 1e-6 ? dir : UP;
+  spawnBloodBurst(headWorld, dv, 40);
+  playSound('thud', 0.6);
+  hudMap.textContent = 'Вы погибли';
+  if (gp) { gp.dropHand(0); gp.dropHand(1); }
+  setTimeout(() => { dying = false; hands.forEach((H) => { H.severedT = 0; }); respawn(); if (currentMap) hudMap.textContent = currentMap.name; }, 1200);
+}
+
+function clearDebris() {
+  pieces.splice(0).forEach((p) => { dynRoot.remove(p.mesh); disposeTree(p.mesh); });
+  hands.forEach((H) => { if (H.grab && H.grab.kind === 'piece') H.grab = null; });
+  clearTearEffects();
+  bloodDrops.length = 0;
+  dummies.forEach((d) => { d.hitMarks.splice(0).forEach((m) => { m.parent && m.parent.remove(m); m.geometry.dispose(); }); });
+}
+
 /* ---- взаимодействие рук с манекенами и кусками ---- */
 function releaseHandGrab(h) {
   const H = hands[h], g = H.grab;
@@ -1026,6 +1153,10 @@ function releaseHandGrab(h) {
     g.ref.held = -1;
     g.ref.vel.copy(H.vel);
     g.ref.spin.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8);
+  } else if (g.part === 'body') {
+    g.ref.vel.copy(H.vel);
+    if (g.ref.vel.length() > 9) g.ref.vel.setLength(9);
+    g.ref.angularVelocity.set((Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3);
   } else if (g.part === 'head') {
     g.ref.headHeld = false;
     g.ref.headPrev.copy(g.ref.headOffset);
@@ -1056,8 +1187,8 @@ function interactDummies(dt) {
         for (const d of dummies) {
           if (d.punchCooldown[h] > 0) continue;
           const targets = [];
-          if (d.hasHead) targets.push({ center: d.headPosition(), radius: 0.14, part: 'head' });
-          targets.push({ center: d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), radius: 0.2, part: 'body' });
+          if (d.hasHead) targets.push({ center: d.headPosition(), radius: 0.11, part: 'head' });
+          targets.push({ center: d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), radius: 0.16, part: 'body' });
           for (let a = 0; a < 2; a++) if (d.hasArm[a]) targets.push({ center: d.hs[a].cur.clone(), radius: 0.07, part: 'arm' + a });
           for (const target of targets) {
             const t = lengthSq > 1e-8 ? THREE.MathUtils.clamp(target.center.clone().sub(H.prevWorld).dot(segment) / lengthSq, 0, 1) : 0;
@@ -1099,7 +1230,7 @@ function interactDummies(dt) {
     // толчки ладонью
     if (!H.fist) {
       for (const d of dummies) {
-        const spheres = [[d.headPosition(), 0.14, d.hasHead], [d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), 0.2, true]];
+        const spheres = [[d.headPosition(), 0.1, d.hasHead], [d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), 0.13, true]];
         for (const [c, r, on] of spheres) {
           if (!on) continue;
           const dx = c.x - H.world.x, dy = c.y - H.world.y, dz = c.z - H.world.z;
@@ -1125,7 +1256,7 @@ function interactDummies(dt) {
     }
 
     // хват
-    if (H.squeeze > 0.35 && !H.grab && !H.fist) {
+    if (H.squeeze > 0.35 && !H.grab && !H.fist && !H.item && !H.itemGrabbing) {
       let best = null, bd = 0.34;
       const consider = (kind, ref, part, pos) => {
         const dd = pos.distanceTo(H.world);
@@ -1139,6 +1270,8 @@ function interactDummies(dt) {
       for (const p of pieces) if (p.held < 0) consider('piece', p, '', p.pos);
       if (best) {
         H.grab = best;
+        best.local = best.offset.clone().applyQuaternion(_q.copy(H.quat).invert());
+        if (best.kind === 'dummy') best.holdQ = _q.copy(H.quat).invert().multiply(best.ref.bodyQ).clone();
         if (best.kind === 'piece') { best.ref.grabBy(h); }
         else {
           best.ref.ragdoll = true;
@@ -1155,11 +1288,8 @@ function interactDummies(dt) {
       } else if (g.kind === 'dummy') {
         const d = g.ref;
         if (g.part === 'head') {
-          const target = _v3.copy(H.world).add(g.offset).sub(d.pos);
-          const pull = _v.copy(target).sub(d.headOffset);
-          const pullLength = pull.length();
-          const pullSpeed = 3.5 + Math.min(5, pullLength * 5);
-          if (pullLength > 1e-5) d.headOffset.addScaledVector(pull, Math.min(1, pullSpeed * dt / pullLength));
+          // жёстко: голова остаётся в точке хвата, без сглаживания
+          d.headOffset.copy(g.local).applyQuaternion(H.quat).add(H.world).sub(d.pos);
           d.headPrev.copy(d.headOffset);
           d.vel.addScaledVector(d.headOffset, 3.6 * dt);
           const lever = new THREE.Vector3(0, -0.3, 0).applyQuaternion(d.bodyQ);
@@ -1176,21 +1306,19 @@ function interactDummies(dt) {
             playSound('pop', 0.3); haptic(h, 0.9, 80);
           }
         } else if (g.part === 'body') {
-          const target = _v3.copy(H.world).add(g.offset);
-          target.y += 0.4;
-          const delta = target.sub(d.pos);
-          d.vel.addScaledVector(delta, 72 * dt);
-          d.vel.lerp(H.vel, Math.min(1, dt * 6));
-          if (d.vel.length() > 8) d.vel.setLength(8);
+          // жёстко, как предмет: тело повторяет вращение кисти без сглаживания
+          d.bodyQ.copy(H.quat).multiply(g.holdQ);
+          const anchor = _v3.copy(g.local).applyQuaternion(H.quat).add(H.world);
+          d.pos.copy(anchor).sub(_v.set(0, -0.4, 0).applyQuaternion(d.bodyQ));
+          d.vel.set(0, 0, 0);
+          d.angularVelocity.set(0, 0, 0);
+          d.downTimer = Math.max(d.downTimer, 1);
         } else if (g.part.startsWith('arm')) {
           const a = +g.part[3];
           const st = d.hs[a];
-          const target = _v3.copy(H.world).add(g.offset);
+          const target = _v3.copy(g.local).applyQuaternion(H.quat).add(H.world);
           const previous = st.cur.clone();
-          const delta = _v.copy(target).sub(st.cur);
-          const distance = delta.length();
-          const pullSpeed = 4.7 + Math.min(5, Math.max(0, distance - 0.4) * 7);
-          if (distance > 1e-5) st.cur.addScaledVector(delta, Math.min(1, pullSpeed * dt / distance));
+          st.cur.copy(target);
           st.plant.copy(st.cur); st.prev.copy(previous); st.t = 1;
           const shoulder = d.av.arms[a].shoulderPos;
           const stretchVector = _v3.copy(st.cur).sub(shoulder);
@@ -1305,6 +1433,9 @@ function runActions(list) {
       case 'teleport': respawn(a.target); break;
       case 'loadMap': if (a.value) loadMap(a.value); break;
       case 'loadLobby': loadLobby(); break;
+      case 'toggleDoor': if (gp) gp.door(a.target, 'toggle'); break;
+      case 'openDoor': if (gp) gp.door(a.target, 'open'); break;
+      case 'closeDoor': if (gp) gp.door(a.target, 'close'); break;
       default: break;
     }
   }
@@ -1348,6 +1479,9 @@ export async function loadMap(id) {
     if (!map) throw new Error('Нет карт');
 
     clearDummies();
+    if (gp) gp.clearMap();
+    world.field = null;
+    nodeById.clear();
     while (mapRoot.children.length) { const c = mapRoot.children.pop(); disposeTree(c); }
     if (skyMesh) { scene.remove(skyMesh); skyMesh = null; }
     buttons = []; guis = []; spawns = []; dummySpawns = []; byName.clear();
@@ -1364,6 +1498,8 @@ export async function loadMap(id) {
 
     const maps = await Store.list();
     const blocks = [];
+    let mine = null;
+    const recyclers = [];
     for (const o of map.objects) {
       switch (o.type) {
         case 'block': {
@@ -1372,8 +1508,15 @@ export async function loadMap(id) {
           mapRoot.add(mesh);
           blocks.push({ ...o, visible: o.visible !== false });
           register(o.name, { kind: 'block', o, node: mesh });
+          nodeById.set(o.id, mesh);
           break;
         }
+        case 'mine': {
+          mine = new Mine(o.seed || 1337);
+          mapRoot.add(mine.buildMesh(THREE));
+          break;
+        }
+        case 'recycler': recyclers.push(o); break;
         case 'spawn': spawns.push(o); break;
         case 'dummyspawn': dummySpawns.push(o); break;
         case 'button': {
@@ -1405,6 +1548,8 @@ export async function loadMap(id) {
       }
     }
     world.setObjects(blocks);
+    world.field = mine;
+    if (gp) gp.onMapReady({ map, mine, recyclers, nodeById, byName, buttons });
     respawn();
     hudMap.textContent = map.name;
     if (!map.lobby) history.replaceState(null, '', '?map=' + encodeURIComponent(map.id));
@@ -1427,7 +1572,6 @@ async function loadLobby() {
 /* Главный цикл                                                        */
 /* ================================================================== */
 const clock = new THREE.Clock();
-const headWorld = new THREE.Vector3();
 
 function frame() {
   const dt = Math.min(0.05, clock.getDelta()) || 0.016;
@@ -1438,13 +1582,15 @@ function frame() {
     camera.position.set(0, CFG.DESK.eye, 0);
   }
   readInput(dt);
+  for (const H of hands) if (H.severedT > 0) { H.severedT -= dt; H.tracked = false; H.fist = false; }
+  if (gp) gp.preUpdate(dt);
   physics(dt);
 
   // возврат в лобби: обе стики нажаты секунду
   if (inXR && hands[0].stick && hands[1].stick) { comboT += dt; if (comboT > 1) { comboT = -5; loadLobby(); } }
   else if (comboT > -4) comboT = 0; else comboT += dt;
 
-  headWorld.set(P.x + camera.position.x, P.y + camera.position.y, P.z + camera.position.z);
+  headWorld.set(P.x + camera.position.x * playerScale, P.y + camera.position.y * playerScale, P.z + camera.position.z * playerScale);
   avatar.setPose(
     { pos: headWorld, quat: camera.quaternion },
     hands.map((H) => ({ pos: H.world, quat: H.quat, curl: H.curl })),
@@ -1455,6 +1601,7 @@ function frame() {
 
   interactUI(dt);
   interactDummies(dt);
+  if (gp) gp.update(dt);
   for (const d of dummies) d.update(dt);
   for (let i = dummies.length - 1; i >= 0; i--) if (dummies[i].dead) dummies.splice(i, 1)[0].dispose();
   for (const p of pieces) p.update(dt);
@@ -1465,6 +1612,15 @@ function frame() {
   if (skyMesh) skyMesh.position.copy(headWorld);
   renderer.render(scene, camera);
 }
+
+gp = createGameplay({
+  THREE, scene, rig, camera, mapRoot, dynRoot, world, P, V, hands, headWorld, avatar,
+  dummies, pieces, CFG, Store, playSound, haptic, aimRay,
+  isXR: () => inXR, keys,
+  spawnDummyAt, severPart, killDummy, severHand, killPlayer, clearDebris, clearDummies,
+  spawnBloodBurst, loadMap, respawn, setScale: (v) => { playerScale = v; }, getScale: () => playerScale,
+  toDisposeTree: disposeTree,
+});
 
 /* ================================================================== */
 /* Старт                                                               */
@@ -1513,4 +1669,4 @@ document.getElementById('btnDesktop').addEventListener('click', () => {
 })();
 
 // для отладки из консоли
-window.__gt = { P, V, hands, world, loadMap, runActions, dummies, pieces, spawnDummy };
+window.__gt = { P, V, hands, world, loadMap, runActions, dummies, pieces, spawnDummy, get gp() { return gp; } };
