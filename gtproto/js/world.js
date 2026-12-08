@@ -28,6 +28,7 @@ export function makeCollider(o) {
   const rot = o.rot || [0, 0, 0];
   const c = {
     id: o.id,
+    src: o,
     active: o.visible !== false,
     surface: o.surface || 'normal',
     hx: Math.max(0.005, Math.abs(size[0]) / 2),
@@ -115,12 +116,22 @@ function sphereVsCollider(c, px, py, pz, r, out) {
   return depth;
 }
 
+// Глубина проникновения сферы в коллайдер (для дверей и т.п.), 0 если нет.
+const _ov = { nx: 0, ny: 0, nz: 0, depth: 0 };
+export function colliderOverlap(c, px, py, pz, r) {
+  const a = c.aabb;
+  if (px + r < a[0] || px - r > a[3] || py + r < a[1] || py - r > a[4] || pz + r < a[2] || pz - r > a[5]) return 0;
+  return sphereVsCollider(c, px, py, pz, r, _ov);
+}
+
 export class World {
   constructor() {
     this.colliders = [];
     this.byId = new Map();
     this.lastNormal = [0, 1, 0];
     this.lastCollider = null;
+    this.field = null;        // Mine или null
+    this._fn = [0, 1, 0];
     this._o = { nx: 0, ny: 0, nz: 0, depth: 0 };
   }
 
@@ -133,6 +144,22 @@ export class World {
       this.colliders.push(c);
       this.byId.set(o.id, c);
     }
+  }
+
+  addObject(o) {
+    const c = makeCollider(o);
+    this.colliders.push(c);
+    this.byId.set(o.id, c);
+    return c;
+  }
+
+  moveCollider(id, pos) {
+    const c = this.byId.get(id);
+    if (!c) return;
+    const act = c.active;
+    const n = makeCollider({ ...c.src, pos });
+    Object.assign(c, n);
+    c.active = act;
   }
 
   setActive(id, active) {
@@ -159,6 +186,10 @@ export class World {
           this.lastCollider = c;
           any = true; hit = true;
         }
+      }
+      if (this.field && this.field.resolveSphere(p, r, this._fn, 1)) {
+        nx += this._fn[0]; ny += this._fn[1]; nz += this._fn[2];
+        any = true; hit = true; this.lastCollider = null;
       }
       if (!any) break;
     }
@@ -210,6 +241,10 @@ export class World {
         }
       }
       if (found >= 0 && (!best || found < best.t)) best = { t: found, collider: c };
+    }
+    if (this.field) {
+      const t = this.field.raycast(ox, oy, oz, dx, dy, dz, best ? best.t : maxDist);
+      if (t >= 0 && (!best || t < best.t)) best = { t, collider: null };
     }
     return best;
   }
