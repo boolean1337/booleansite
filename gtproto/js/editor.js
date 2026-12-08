@@ -35,7 +35,7 @@ let dirty = false;
 let mapList = [];
 const nodes = new Map();
 
-const TYPE_LABEL = { block: 'блок', spawn: 'спавн', button: 'кнопка', gui: 'gui', maplist: 'карты', dummyspawn: 'манекен' };
+const TYPE_LABEL = { block: 'блок', spawn: 'спавн', button: 'кнопка', gui: 'gui', maplist: 'карты', dummyspawn: 'манекен', mine: 'шахта', recycler: 'переработчик' };
 
 /* ---- undo ---- */
 let undoStack = [], redoStack = [], lastSnap = '', pending = false, commitT = 0;
@@ -146,6 +146,25 @@ function makeNode(o) {
       const head = new THREE.Mesh(new THREE.SphereGeometry(0.14, 14, 10), m);
       head.position.y = 1.0;
       n.add(body, head);
+      applyT(n, o);
+      break;
+    }
+    case 'mine': {
+      n = new THREE.Group();
+      const m = new THREE.MeshStandardMaterial({ color: '#8a7f73', transparent: true, opacity: 0.55, roughness: 1 });
+      const dome = new THREE.Mesh(new THREE.SphereGeometry(5.5, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2), m);
+      dome.position.y = 0;
+      n.add(dome);
+      applyT(n, o);
+      break;
+    }
+    case 'recycler': {
+      n = new THREE.Group();
+      const m = new THREE.MeshStandardMaterial({ color: '#6c777b', roughness: 0.6 });
+      const body = new THREE.Mesh(new THREE.BoxGeometry(1.78, 1.5, 1.27), m); body.position.y = 0.75;
+      const fun = new THREE.Mesh(new THREE.ConeGeometry(0.7, 0.5, 4), m); fun.position.y = 1.75; fun.rotation.y = Math.PI / 4;
+      const front = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.9, 0.06), new THREE.MeshStandardMaterial({ color: '#2d3438' })); front.position.set(0.25, 0.9, 0.66);
+      n.add(body, fun, front);
       applyT(n, o);
       break;
     }
@@ -410,6 +429,7 @@ function loop(t) {
 const ADD = [
   ['block', 'Блок'], ['plane', 'Плоскость'], ['spawn', 'Точка спавна'], ['button', 'Кнопка'],
   ['gui', 'GUI-панель'], ['maplist', 'Выбор карт'], ['dummyspawn', 'Спавн манекена'],
+  ['mine', 'Шахта (пещера)'], ['recycler', 'Переработчик + магазин'],
 ];
 for (const [t, label] of ADD) $('addGrid').append(el('button', { onclick: () => addObject(t) }, label));
 
@@ -545,10 +565,12 @@ const TARGET_KINDS = {
   toggle: ['block', 'button', 'gui', 'maplist'], show: ['block', 'button', 'gui', 'maplist'], hide: ['block', 'button', 'gui', 'maplist'],
   setColor: ['block'], openGui: ['gui', 'maplist'], closeGui: ['gui', 'maplist'], toggleGui: ['gui', 'maplist'],
   spawnDummy: ['dummyspawn'], teleport: ['spawn'],
+  toggleDoor: ['door'], openDoor: ['door'], closeDoor: ['door'],
 };
 
 function targetOptions(type) {
   const kinds = TARGET_KINDS[type] || [];
+  if (kinds[0] === 'door') return [...new Set(map.objects.filter((o) => o.type === 'block' && o.door && o.name).map((o) => o.name))];
   const names = [...new Set(map.objects.filter((o) => kinds.includes(o.type) && o.name).map((o) => o.name))];
   return names;
 }
@@ -638,6 +660,30 @@ function refreshProps() {
     d.append(vec2('Сужение X/Z', o.taper || (o.taper = [1, 1]), 0.05, 0.05));
     d.append(vec2('Сдвиг верха', o.shear || (o.shear = [0, 0]), 0.1));
     box.append(d);
+
+    const dr = el('div', { class: 'sect' });
+    const dc = el('input', { type: 'checkbox' });
+    dc.checked = !!o.door;
+    dc.addEventListener('change', () => { touch(); if (dc.checked) o.door = { move: [0, 3, 0], time: 1.5, open: false, deadly: true }; else delete o.door; rerender(); });
+    dr.append(row('Дверь', dc));
+    if (o.door) {
+      dr.append(el('div', { class: 'hint' }, 'Кнопка с действием "Открыть/закрыть дверь" и именем этого блока двигает его. Кнопка красная пока дверь движется, зелёная когда стоит. Закрываясь, дверь калечит и убивает.'));
+      dr.append(vec3('Смещение открытой', o.door.move, 0.1));
+      dr.append(numRow('Время хода, с', o.door, 'time', 0.1, 0.2));
+      dr.append(checkRow('Открыта в начале', o.door, 'open', false));
+      dr.append(checkRow('Опасна (калечит)', o.door, 'deadly', true));
+    }
+    box.append(dr);
+  }
+
+  if (o.type === 'mine') {
+    const m = el('div', { class: 'sect' });
+    m.append(el('div', { class: 'hint' }, 'Процедурная пещера в координатах карты (центр у входа в 0,0,0). Одинаковый seed - одинаковая шахта. Залежи: золото, сапфиры, алмазы, изумруды по зонам. Ставь рядом "Переработчик".'));
+    m.append(numRow('Seed', o, 'seed', 1, 1));
+    box.append(m);
+  }
+  if (o.type === 'recycler') {
+    box.append(el('div', { class: 'sect hint' }, 'Руда в воронку превращается в монеты. На экране спереди за монеты покупаются предметы. Поворот Y - куда смотрит экран.'));
   }
 
   if (o.type === 'button') {
