@@ -264,7 +264,8 @@ function probeStep(H, pr, radius, extraReach, h, dt, headL, S) {
     let dz = was ? pr.last[2] - target[2] : anchor[2] - target[2];
     const moved = dx * dx + dy * dy + dz * dz > 1e-9;
     // щуп почти неподвижен относительно тела: не тянет (нет залипания и дрожи), только держит от проваливания
-    const still = pr.hasPrev && pr.local.distanceTo(pr.prevLocal) / Math.max(dt, 1e-4) < 0.3 * S;
+    // "опора без тяги" только для пола; стена и потолок держат полноценно (рука прилипает к якорю)
+    const still = pr.normal.y > 0.5 && pr.hasPrev && pr.local.distanceTo(pr.prevLocal) / Math.max(dt, 1e-4) < 0.3 * S;
     if (was && still) {
       const dn = Math.max(0, dx * pr.normal.x + dy * pr.normal.y + dz * pr.normal.z);
       dx = pr.normal.x * dn; dy = pr.normal.y * dn; dz = pr.normal.z * dn;
@@ -695,7 +696,7 @@ class TissueStrand {
       this.line.setMatrixAt(i, this.segmentMatrix);
     }
     this.line.instanceMatrix.needsUpdate = true;
-    if (this.age > 6) this.done = true;
+    if (this.age > 16) this.done = true;
   }
 
   dispose() {
@@ -719,14 +720,14 @@ function createTearEffects(dummy, piece, kind, arm = 0) {
   addBleeder((pos, dir) => { if (dummy.dead) return false; pos.copy(anchor()); dir.copy(outward); return true; });
   addBleeder((pos, dir) => { if (piece.dead || pieces.indexOf(piece) < 0) return false; pos.copy(piece.pos); dir.copy(outward).negate(); return true; });
   const items = [];
-  const count = kind === 'head' ? 7 : 5;
+  const count = (kind === 'head' ? 7 : 5) + 2;           // последние 2 - красные сосуды
   const colors = [0x642629, 0x9b514b, 0x4c3434];
   for (let i = 0; i < count; i++) {
     const offsetA = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.035);
     const offsetB = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.025);
-    items.push(new TissueStrand(anchor, piece, offsetA, offsetB, colors[i % colors.length], kind === 'head' ? 0.95 : 1.1));
+    items.push(new TissueStrand(anchor, piece, offsetA, offsetB, i >= count - 2 ? 0x8f1c1c : colors[i % colors.length], kind === 'head' ? 0.95 : 1.1));
   }
-  while (tearEffects.length >= 4) {
+  while (tearEffects.length >= 8) {
     const expired = tearEffects.shift();
     expired.forEach((strand) => strand.dispose());
   }
