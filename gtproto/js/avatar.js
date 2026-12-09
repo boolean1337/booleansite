@@ -246,15 +246,15 @@ export class Avatar {
   }
 
   // head: {pos, quat}; hands: [{pos, quat, curl:[thumb,index,middle]}, ...] (0 - левая)
-  setPose(head, hands, dt = 0.016, bodyAnchor = head.pos, torsoQuaternion = head.quat) {
+  setPose(head, hands, dt = 0.016, bodyAnchor = head.pos, torsoQuaternion = head.quat, rig = null) {
     const THREE = this.THREE;
     const e = this._e.setFromQuaternion(torsoQuaternion, 'YXZ');
     const yaw = e.y, pitch = e.x, roll = e.z;
     this.bodyYaw = yaw;
     const by = yaw;
 
-    const fwd = new THREE.Vector3(-Math.sin(by), 0, -Math.cos(by));
-    const right = new THREE.Vector3(Math.cos(by), 0, -Math.sin(by));
+    const fwd = rig ? rig.fwd.clone() : new THREE.Vector3(-Math.sin(by), 0, -Math.cos(by));
+    const right = rig ? rig.right.clone() : new THREE.Vector3(Math.cos(by), 0, -Math.sin(by));
 
     // голова
     this.head.position.copy(head.pos);
@@ -265,7 +265,7 @@ export class Avatar {
     const lean = THREE.MathUtils.clamp(-pitch, -1.2, 1.2) * 0.9;
     const side = THREE.MathUtils.clamp(roll, -0.9, 0.9) * 0.8;
 
-    const neck = this.neck.copy(bodyAnchor).add(this._neckOffset.set(0, -0.165, 0).applyQuaternion(torsoQuaternion));
+    const neck = rig ? this.neck.copy(rig.neck) : this.neck.copy(bodyAnchor).add(this._neckOffset.set(0, -0.165, 0).applyQuaternion(torsoQuaternion));
     const headBottom = this._headBottom.set(0, -0.125, 0).applyQuaternion(head.quat).add(head.pos);
     const neckDir = this._neckDir.subVectors(headBottom, neck);
     const neckLength = neckDir.length();
@@ -281,7 +281,7 @@ export class Avatar {
     for (let i = 0; i < SEG; i++) {
       const k = 1 - i * 0.22;
       const la = lean * k, sd = side * k;
-      const dir = new THREE.Vector3(0, -Math.cos(la), 0).addScaledVector(fwd, -Math.sin(la)).addScaledVector(right, Math.sin(sd)).normalize();
+      const dir = rig ? rig.up.clone().negate() : new THREE.Vector3(0, -Math.cos(la), 0).addScaledVector(fwd, -Math.sin(la)).addScaledVector(right, Math.sin(sd)).normalize();
       Y.copy(dir).negate();
       const back = fwd.clone().negate();
       Z.copy(back).addScaledVector(Y, -back.dot(Y)).normalize();   // назад, ортогонально Y
@@ -311,7 +311,7 @@ export class Avatar {
 
       const wristT = new THREE.Vector3(0, 0, 0.055).applyQuaternion(hp.quat).add(hp.pos);
       const sgn = h === 0 ? -1 : 1;
-      const pole = new THREE.Vector3(0, -1, 0).addScaledVector(right, sgn * 0.55).addScaledVector(fwd, -0.35);
+      const pole = (rig ? rig.up.clone().negate() : new THREE.Vector3(0, -1, 0)).addScaledVector(right, sgn * 0.55).addScaledVector(fwd, -0.35);
       this._ik(A, wristT, pole);
     }
     this.root.updateMatrixWorld(true);

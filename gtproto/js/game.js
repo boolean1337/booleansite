@@ -3,12 +3,14 @@ import { Store, playSound, setMapSounds, buildBlock, buildButton, buildGuiPanel,
 import { World } from './world.js';
 import { Avatar, buildArmPiece, buildHeadPiece } from './avatar.js';
 import { Mine } from './mine.js';
+import { Rag, RAG_DEFAULTS, HM } from './ragdoll.js';
 import { createGameplay } from './gameplay.js';
 
 /* ================================================================== */
 /* Настройки (можно крутить)                                          */
 /* ================================================================== */
 const CFG = {
+  ...RAG_DEFAULTS, tear: true,   // пороги разрыва, жёсткость, тягучесть (см. ragdoll.js)
   HAND_R: 0.045,        // радиус сферы-ладони
   HEAD_R: 0.11,
   GRAVITY: 9.8,
@@ -750,6 +752,7 @@ function clearTearEffects() {
   bloodCloud.count = 0;
 }
 
+const _vDown = new THREE.Vector3(0, -0.4, 0), _vFwd = new THREE.Vector3(0, 0, -1), _m4 = new THREE.Matrix4();
 const qz90 = (s) => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), s * Math.PI / 2);
 
 const punchMarkMaterial = new THREE.MeshBasicMaterial({ color: 0x493f42, transparent: true, opacity: 0.52, depthWrite: false, side: THREE.DoubleSide });
@@ -765,6 +768,9 @@ class Dummy {
     this.bodyTurn = new THREE.Quaternion();
     this.angularVelocity = new THREE.Vector3();
     this.ragdoll = false;
+    this.rag = null;
+    this.velApplied = new THREE.Vector3();
+    this.headQ = new THREE.Quaternion();
     this.wasRagdoll = false;
     this.spineReady = false;
     this.spineNodes = Array.from({ length: 10 }, () => new THREE.Vector3());
@@ -793,7 +799,51 @@ class Dummy {
     this.init = false;
   }
   dispose() { dynRoot.remove(this.av.root); dynRoot.remove(this.spineMesh); disposeTree(this.av.root, true); }
-  headPosition(out = new THREE.Vector3()) { return out.copy(this.pos).add(this.headOffset); }
+  headPosition(out = new THREE.Vector3()) { return this.rag && this.ragdoll ? out.copy(this.rag.P[5].p) : out.copy(this.pos).add(this.headOffset); }
+  bodyCenter(out = new THREE.Vector3()) { return this.rag && this.ragdoll ? this.rag.center(out) : out.copy(this.pos).add(_vDown); }
+  ensureRag() {
+    if (this.rag) return;
+    if (!this.init) { const r = this.ragdoll; this.ragdoll = false; this.update(0.016); this.ragdoll = r; }
+    this.rag = new Rag(THREE, this, CFG, world);
+    this.velApplied.set(0, 0, 0);
+  }
+
+  // ragdoll: верле-скелет (ragdoll.js) двигает нашу модель
+  updateRag(dt) {
+    this.ensureRag();
+    const R = this.rag, P = R.P, A = this.av;
+    R.att[0] = this.hasArm[0]; R.att[1] = this.hasArm[1]; R.att[2] = this.hasHead;
+    // внешние толчки (удары, взрывы, пила) приходят через vel и angularVelocity
+    const dv = _v.copy(this.vel).sub(this.velApplied);
+    if (dv.lengthSq() > 1e-5 || this.angularVelocity.lengthSq() > 1e-5) R.impulse(dv, this.angularVelocity, R.center(_v2));
+    this.angularVelocity.set(0, 0, 0);
+    R.run(dt);
+    R.velocity(this.vel); this.velApplied.copy(this.vel);
+    this.pos.copy(P[1].p).addScaledVector(R.tu, 0.165);
+    _m4.makeBasis(R.tr, R.tu, _v.copy(R.tf).negate());
+    this.bodyQ.setFromRotationMatrix(_m4);
+    this.headOffset.copy(P[5].p).sub(this.pos);
+    for (let h = 0; h < 2; h++) { const st = this.hs[h]; st.prev.copy(st.cur); st.cur.copy(P[h ? 11 : 8].p); st.elbow.copy(P[h ? 10 : 7].p); }
+    if (this.pos.y < (currentMap ? currentMap.killY ?? -40 : -40)) { this.dead = true; return; }
+
+    _m4.makeBasis(_v2.copy(R.hu).cross(_v3.copy(R.hf).negate()), R.hu, _v3.copy(R.hf).negate());
+    this.headQ.setFromRotationMatrix(_m4);
+    const hands = [0, 1].map((h) => {
+      const dir = _v.copy(P[h ? 11 : 8].p).sub(P[h ? 10 : 7].p);
+      if (dir.lengthSq() < 1e-8) dir.set(0, -1, 0);
+      dir.normalize();
+      return { pos: P[h ? 11 : 8].p, quat: new THREE.Quaternion().setFromUnitVectors(_vFwd, dir).multiply(qz90(h === 0 ? -1 : 1)), curl: [0.3, 0.38, 0.4] };
+    });
+    A.setPose({ pos: P[5].p, quat: this.headQ }, hands, dt, this.pos, this.bodyQ, { neck: P[1].p, up: R.tu, right: R.tr, fwd: R.tf });
+    A.neckLink.visible = false;
+    A.setHeadVisible(this.hasHead);
+    A.setArmVisible(0, this.hasArm[0]);
+    A.setArmVisible(1, this.hasArm[1]);
+    A.setElbows([this.hasArm[0] ? P[7].p : A.arms[0].elbowPos, this.hasArm[1] ? P[10].p : A.arms[1].elbowPos]);
+    this.init = true;
+    this.wasRagdoll = true;
+    this.updateSpine(dt);
+  }
 
   addPunchMark(point, normal, part) {
     let parent = this.av.head;
@@ -825,7 +875,7 @@ class Dummy {
   updateSpine(dt) {
     if (!this.hasHead) { this.spineMesh.count = 0; return; }
     const from = this.av.neck;
-    const to = new THREE.Vector3(0, -0.125, 0).applyQuaternion(this.bodyQ).add(this.headPosition(_v2));
+    const to = new THREE.Vector3(0, -0.125, 0).applyQuaternion(this.ragdoll ? this.headQ : this.bodyQ).add(this.headPosition(_v2));
     const span = from.distanceTo(to);
     if (!this.spineReady) {
       for (let i = 0; i < 10; i++) {
@@ -901,6 +951,7 @@ class Dummy {
   }
 
   update(dt) {
+    if (this.ragdoll && dt > 0) { this.updateRag(dt); return; }
     const v = this.vel;
     if (this.grounded) this.downTimer = Math.max(0, this.downTimer - dt);
     for (let h = 0; h < 2; h++) this.punchCooldown[h] = Math.max(0, this.punchCooldown[h] - dt);
@@ -1230,6 +1281,28 @@ function clearDebris() {
   dummies.forEach((d) => { d.hitMarks.splice(0).forEach((m) => { m.parent && m.parent.remove(m); m.geometry.dispose(); }); });
 }
 
+// разрывы, найденные рэгдоллом: отделяем часть, а если её держала рука - кусок остаётся в руке
+function processTears() {
+  for (const d of dummies) {
+    if (!d.rag || !d.rag.events.length) continue;
+    for (const part of d.rag.events.splice(0)) {
+      const P = d.rag.P;
+      let holder = -1;
+      hands.forEach((H, i) => { if (H.grab && H.grab.kind === 'dummy' && H.grab.ref === d && H.grab.part === part) holder = i; });
+      const dir = part === 'head' ? _v.copy(P[5].p).sub(P[1].p) : _v.copy(P[+part[3] ? 11 : 8].p).sub(P[+part[3] ? 3 : 2].p);
+      const pc = severPart(d, part, dir, 0.4);
+      if (!pc) continue;
+      pc.vel.copy(d.vel);
+      if (holder >= 0) {
+        pc.grabBy(holder);
+        hands[holder].grab = { kind: 'piece', ref: pc, part: '' };
+        haptic(holder, 0.9, 80);
+      }
+      playSound('pop', 0.35);
+    }
+  }
+}
+
 /* ---- взаимодействие рук с манекенами и кусками ---- */
 function releaseHandGrab(h) {
   const H = hands[h], g = H.grab;
@@ -1238,23 +1311,16 @@ function releaseHandGrab(h) {
     g.ref.held = -1;
     g.ref.vel.copy(H.vel);
     g.ref.spin.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8);
-  } else if (g.part === 'body') {
-    g.ref.vel.copy(H.vel);
-    if (g.ref.vel.length() > 9) g.ref.vel.setLength(9);
-    g.ref.angularVelocity.set((Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3);
-  } else if (g.part === 'head') {
-    g.ref.headHeld = false;
-    g.ref.headPrev.copy(g.ref.headOffset);
-  } else if (g.part.startsWith('arm')) {
-    g.ref.hs[+g.part[3]].held = false;
-    g.ref.hs[+g.part[3]].prev.copy(g.ref.hs[+g.part[3]].cur);
-    g.ref.hs[+g.part[3]].tearT = 0;
+  } else if (g.ref.rag) {
+    g.ref.rag.holds.length = 0;      // отпущенная точка летит дальше по инерции верле
+    g.ref.rag.wake();
   }
   H.grab = null;
 }
 
 function interactDummies(dt) {
   const hr = 0.065;
+  for (const d of dummies) if (d.rag) d.rag.holds.length = 0;
   for (let h = 0; h < 2; h++) {
     const H = hands[h];
     if (!H.tracked) continue;
@@ -1273,7 +1339,7 @@ function interactDummies(dt) {
           if (d.punchCooldown[h] > 0) continue;
           const targets = [];
           if (d.hasHead) targets.push({ center: d.headPosition(), radius: 0.11, part: 'head' });
-          targets.push({ center: d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), radius: 0.16, part: 'body' });
+          targets.push({ center: d.bodyCenter(), radius: 0.16, part: 'body' });
           for (let a = 0; a < 2; a++) if (d.hasArm[a]) targets.push({ center: d.hs[a].cur.clone(), radius: 0.07, part: 'arm' + a });
           for (const target of targets) {
             const t = lengthSq > 1e-8 ? THREE.MathUtils.clamp(target.center.clone().sub(H.prevWorld).dot(segment) / lengthSq, 0, 1) : 0;
@@ -1296,15 +1362,13 @@ function interactDummies(dt) {
           strikeDirection.normalize();
           const impulse = THREE.MathUtils.clamp(1.7 + speed * 0.9, 2.5, 7.5);
           d.ragdoll = true;
-          d.downTimer = 2;
+          d.ensureRag();
           d.punchCooldown[h] = 0.16;
-          d.vel.addScaledVector(strikeDirection, impulse);
-          d.vel.y += 0.45;
-          if (d.vel.length() > 9) d.vel.setLength(9);
-          const lever = hitPoint.clone().sub(d.pos);
-          d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, strikeDirection).multiplyScalar(5));
-          d.angularVelocity.add(new THREE.Vector3(strikeDirection.z, 0, -strikeDirection.x).multiplyScalar(1.8));
-          if (d.angularVelocity.length() > 9) d.angularVelocity.setLength(9);
+          // всему телу часть импульса, а в точку удара - основная (конечность летит сильнее)
+          const imp = strikeDirection.clone().multiplyScalar(impulse);
+          imp.y += 0.45;
+          d.rag.impulse(_v2.copy(imp).multiplyScalar(0.4), null, null);
+          d.rag.hitPoint(target.part === 'head' ? 5 : target.part === 'body' ? 1 : (target.part === 'arm1' ? 11 : 8), imp.multiplyScalar(1.1));
           d.addPunchMark(hitPoint, normal, target.part);
           playSound('thud', 0.55);
           haptic(h, 0.72, 55);
@@ -1315,7 +1379,7 @@ function interactDummies(dt) {
     // толчки ладонью
     if (!H.fist) {
       for (const d of dummies) {
-        const spheres = [[d.headPosition(), 0.1, d.hasHead], [d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), 0.13, true]];
+        const spheres = [[d.headPosition(), 0.1, d.hasHead], [d.bodyCenter(), 0.13, true]];
         for (const [c, r, on] of spheres) {
           if (!on) continue;
           const dx = c.x - H.world.x, dy = c.y - H.world.y, dz = c.z - H.world.z;
@@ -1349,19 +1413,22 @@ function interactDummies(dt) {
       };
       for (const d of dummies) {
         if (d.hasHead) consider('dummy', d, 'head', d.headPosition(_v2));
-        consider('dummy', d, 'body', d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)));
+        consider('dummy', d, 'body', d.bodyCenter());
         for (let a = 0; a < 2; a++) if (d.hasArm[a]) consider('dummy', d, 'arm' + a, d.hs[a].cur);
       }
       for (const p of pieces) if (p.held < 0) consider('piece', p, '', p.pos);
       if (best) {
         H.grab = best;
         best.local = best.offset.clone().applyQuaternion(_q.copy(H.quat).invert());
-        if (best.kind === 'dummy') best.holdQ = _q.copy(H.quat).invert().multiply(best.ref.bodyQ).clone();
         if (best.kind === 'piece') { best.ref.grabBy(h); }
         else {
-          best.ref.ragdoll = true;
-          if (best.part === 'head') { best.ref.headHeld = true; best.ref.headPrev.copy(best.ref.headOffset); }
-          else if (best.part.startsWith('arm')) best.ref.hs[+best.part[3]].held = true;
+          const d = best.ref;
+          d.ragdoll = true; d.ensureRag();
+          const P = d.rag.P;
+          // какую точку скелета держим
+          best.pi = best.part === 'head' ? 5 : best.part === 'body' ? (P[1].p.distanceTo(H.world) < P[0].p.distanceTo(H.world) ? 1 : 0) : (best.part === 'arm1' ? 11 : 8);
+          best.local.copy(P[best.pi].p).sub(H.world).applyQuaternion(_q.copy(H.quat).invert());
+          d.rag.wake();
         }
         haptic(h, 0.5, 40);
       }
@@ -1372,57 +1439,12 @@ function interactDummies(dt) {
         releaseHandGrab(h);
       } else if (g.kind === 'dummy') {
         const d = g.ref;
-        if (g.part === 'head') {
-          // жёстко: голова остаётся в точке хвата, без сглаживания
-          d.headOffset.copy(g.local).applyQuaternion(H.quat).add(H.world).sub(d.pos);
-          d.headPrev.copy(d.headOffset);
-          d.vel.addScaledVector(d.headOffset, 3.6 * dt);
-          const lever = new THREE.Vector3(0, -0.3, 0).applyQuaternion(d.bodyQ);
-          d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, d.headOffset).multiplyScalar(2 * dt));
-          const stretch = d.headOffset.length();
-          d.headTearT = stretch > 0.55 ? d.headTearT + dt : Math.max(0, d.headTearT - dt * 3);
-          if (d.headTearT > 0.1 && d.hasHead) {
-            const headPos = d.headPosition(_v2).clone();
-            d.hasHead = false;
-            d.headHeld = false;
-            const pc = new Piece('head', 0, headPos, H.quat);
-            pc.grabBy(h); pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
-            createTearEffects(d, pc, 'head');
-            playSound('pop', 0.3); haptic(h, 0.9, 80);
-          }
-        } else if (g.part === 'body') {
-          // жёстко, как предмет: тело повторяет вращение кисти без сглаживания
-          d.bodyQ.copy(H.quat).multiply(g.holdQ);
-          const anchor = _v3.copy(g.local).applyQuaternion(H.quat).add(H.world);
-          d.pos.copy(anchor).sub(_v.set(0, -0.4, 0).applyQuaternion(d.bodyQ));
-          d.vel.set(0, 0, 0);
-          d.angularVelocity.set(0, 0, 0);
-          d.downTimer = Math.max(d.downTimer, 1);
-        } else if (g.part.startsWith('arm')) {
-          const a = +g.part[3];
-          const st = d.hs[a];
-          const target = _v3.copy(g.local).applyQuaternion(H.quat).add(H.world);
-          const previous = st.cur.clone();
-          st.cur.copy(target);
-          st.plant.copy(st.cur); st.prev.copy(previous); st.t = 1;
-          const shoulder = d.av.arms[a].shoulderPos;
-          const stretchVector = _v3.copy(st.cur).sub(shoulder);
-          const dist = stretchVector.length();
-          d.vel.addScaledVector(_v.copy(stretchVector).setY(0), 8 * dt);
-          const lever = _v.copy(st.cur).sub(d.pos);
-          d.angularVelocity.add(new THREE.Vector3().crossVectors(lever, stretchVector).multiplyScalar(dt * 1.8));
-          st.tearT = dist > 0.88 ? st.tearT + dt : Math.max(0, st.tearT - dt * 3);
-          if (st.tearT > 0.1 && d.hasArm[a]) {
-            const direction = stretchVector.clone().normalize();
-            const tearAt = shoulder.clone().addScaledVector(direction, 0.15);
-            const armQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
-            d.hasArm[a] = false; st.held = false;
-            const pc = new Piece('arm', a, tearAt, armQuat);
-            pc.vel.copy(d.vel).addScaledVector(H.vel, 0.25);
-            pc.grabBy(h); pieces.push(pc); H.grab = { kind: 'piece', ref: pc, part: '' };
-            createTearEffects(d, pc, 'arm', a);
-            playSound('pop', 0.3); haptic(h, 0.9, 80);
-          }
+        if (!dummies.includes(d) || !d.rag) { H.grab = null; }
+        else {
+          // точка скелета тянется к руке; пока её держат, связь с телом становится "сырной" (см. ragdoll.js)
+          const T = _v3.copy(g.local).applyQuaternion(H.quat).add(H.world);
+          d.rag.holds.push({ i: g.pi, t: T.clone(), vmax: 30 / (1 + 2 * HM[g.pi]) });
+          d.rag.wake();
         }
       }
     }
@@ -1690,6 +1712,7 @@ function frame() {
   interactDummies(dt);
   if (gp) gp.update(dt);
   for (const d of dummies) d.update(dt);
+  processTears();
   for (let i = dummies.length - 1; i >= 0; i--) if (dummies[i].dead) dummies.splice(i, 1)[0].dispose();
   for (const p of pieces) p.update(dt);
   for (let i = pieces.length - 1; i >= 0; i--) if (pieces[i].dead) { dynRoot.remove(pieces[i].mesh); pieces.splice(i, 1); }

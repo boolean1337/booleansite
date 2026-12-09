@@ -322,7 +322,7 @@ export function createGameplay(ctx) {
   function bodyTargets(d) {
     const list = [];
     if (d.hasHead) list.push({ c: d.headPosition(new THREE.Vector3()), r: 0.17, part: 'head' });
-    list.push({ c: d.pos.clone().add(new THREE.Vector3(0, -0.4, 0)), r: 0.23, part: 'body' });
+    list.push({ c: d.bodyCenter(), r: 0.23, part: 'body' });
     for (let a = 0; a < 2; a++) if (d.hasArm[a]) list.push({ c: d.hs[a].cur.clone(), r: 0.1, part: 'arm' + a });
     return list;
   }
@@ -787,7 +787,7 @@ export function createGameplay(ctx) {
     }
     if (colliderOverlap(c, headWorld.x, headWorld.y, headWorld.z, 0.15) || colliderOverlap(c, headWorld.x, headWorld.y - 0.5, headWorld.z, 0.2)) safeKill(dir);
     for (const d of dummies.slice()) {
-      const body = d.pos.clone(); body.y -= 0.4;
+      const body = d.bodyCenter();
       if (colliderOverlap(c, body.x, body.y, body.z, 0.2)) { ctx.killDummy(d, dir); continue; }
       if (d.hasHead) { const hp = d.headPosition(new THREE.Vector3()); if (colliderOverlap(c, hp.x, hp.y, hp.z, 0.14)) ctx.severPart(d, 'head', dir, 2); }
       for (let a = 0; a < 2; a++) if (d.hasArm[a]) { const p = d.hs[a].cur; if (colliderOverlap(c, p.x, p.y, p.z, 0.07)) ctx.severPart(d, 'arm' + a, dir, 2); }
@@ -846,6 +846,8 @@ export function createGameplay(ctx) {
       tog(2, 'Пушка манекенов', O.gun === 'dummy', () => { O.gun = O.gun === 'dummy' ? null : 'dummy'; });
       wide(3, 'Убить всех манекенов', () => dummies.slice().forEach((d) => ctx.killDummy(d, Y)));
       wide(4, 'Убрать всех манекенов', () => ctx.clearDummies());
+      spinner(5, 'Порог разрыва руки', fixed(ctx.CFG.tearArm, 2) + ' м', () => { ctx.CFG.tearArm = Math.max(0.1, +(ctx.CFG.tearArm - 0.04).toFixed(2)); }, () => { ctx.CFG.tearArm = Math.min(1.2, +(ctx.CFG.tearArm + 0.04).toFixed(2)); });
+      spinner(6, 'Порог разрыва головы', fixed(ctx.CFG.tearHead, 2) + ' м', () => { ctx.CFG.tearHead = Math.max(0.1, +(ctx.CFG.tearHead - 0.04).toFixed(2)); }, () => { ctx.CFG.tearHead = Math.min(1.5, +(ctx.CFG.tearHead + 0.04).toFixed(2)); });
     } else if (O.tab === 1) {
       spinner(0, 'Предмет', SPAWN_LIST[O.itemIdx].label, () => { O.itemIdx = (O.itemIdx + SPAWN_LIST.length - 1) % SPAWN_LIST.length; }, () => { O.itemIdx = (O.itemIdx + 1) % SPAWN_LIST.length; });
       wide(1, 'Создать предмет', () => spawnItemFront());
