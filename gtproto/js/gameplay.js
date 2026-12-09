@@ -7,6 +7,7 @@ import {
   oreValue, buildOreModel, buildItemModel, buildDeposit, buildRecycler, RECYCLER,
 } from './items.js';
 import { colliderOverlap } from './world.js';
+import { createCameraSystem, CAM_MODES, CAM_RES } from './camera.js';
 
 const COIN_KEY = 'ape_run_coins';
 const ORE_COLORS = { gold: '#d4a63c', sapphire: '#7c62b0', diamond: '#a8d4dc', emerald: '#4f9a6a' };
@@ -768,7 +769,7 @@ export function createGameplay(ctx) {
   }
   function door(name, mode) {
     for (const d of S.doors) {
-      if (d.o.name !== name) continue;
+      if (d.o.name !== name && d.o.group !== name) continue;
       let dir = d.dir;
       if (mode === 'toggle') dir = d.dir !== 0 ? -d.dir : (d.t >= 1 ? -1 : 1);
       else if (mode === 'open') dir = d.t >= 1 ? 0 : 1;
@@ -811,7 +812,7 @@ export function createGameplay(ctx) {
   /* ================================================================ */
   /* Меню владельца                                                    */
   /* ================================================================ */
-  const TABS = ['Манекены', 'Предметы', 'Игрок', 'Мир', 'Экономика'];
+  const TABS = ['Манекены', 'Предметы', 'Игрок', 'Мир', 'Экономика', 'Камера'];
   const SPAWN_LIST = [
     ...SPAWNABLE_ITEMS.map((k) => ({ label: ITEM_DEFS[k].name, make: (pos) => makeItem('tool', k, pos) })),
     ...ORE_TYPES.flatMap((t) => ORE_SIZES[t].map((s) => ({ label: ORE_NAMES[t] + ', ' + SIZE_NAMES[s], make: (pos) => makeItem('ore', 'ore', pos, { ore: t, size: s }) }))),
@@ -822,6 +823,7 @@ export function createGameplay(ctx) {
   };
   const fixed = (v, d = 1) => v.toFixed(d);
 
+  const cam = createCameraSystem(ctx);
   const menu = new UIPanel(740, 760, 1900, (p) => {
     const setTab = (d) => { O.tab = (O.tab + d + TABS.length) % TABS.length; p.dirty = true; if (O.tab === 3) refreshMaps(); };
     p.btn(20, 20, 90, 70, '<', () => setTab(-1));
@@ -866,6 +868,16 @@ export function createGameplay(ctx) {
       wide(3, 'Вернуться в лобби', () => { O.open = false; ctx.Store.lobbyId().then((id) => id && ctx.loadMap(id)); });
       wide(4, 'Восстановить все залежи', () => { for (const d of S.deposits) { d.alive = true; d.hits = 0; if (d.model) { d.model.visible = true; d.model.userData.setStage(0); } } });
       wide(5, 'Респавн на точке', () => { O.open = false; ctx.respawn(); });
+    } else if (O.tab === 5) {
+      const C = cam.C;
+      spinner(0, 'Режим', CAM_MODES[C.mode], () => cam.cycleMode(-1), () => cam.cycleMode(1));
+      spinner(1, 'Угол обзора (FOV)', C.fov + ' град', () => { C.fov = Math.max(30, C.fov - 5); }, () => { C.fov = Math.min(120, C.fov + 5); });
+      spinner(2, 'Плавность', Math.round(C.smooth * 100) + '%', () => { C.smooth = Math.max(0, +(C.smooth - 0.1).toFixed(2)); }, () => { C.smooth = Math.min(1, +(C.smooth + 0.1).toFixed(2)); });
+      wide(3, C.rec ? 'СТОП  ' + cam.fmt(C.recTime) : 'ЗАПИСЬ', () => { cam.toggleRec(); p.dirty = true; }, { on: C.rec, toggle: true });
+      pair(4, 'Экран: ' + (C.preview ? 'вкл' : 'выкл'), () => { C.preview = !C.preview; p.dirty = true; }, C.facing === 'front' ? 'Камера: фронт' : 'Камера: тыл', () => { cam.setFacing(C.facing === 'front' ? 'rear' : 'front'); p.dirty = true; });
+      wide(5, 'Поставить камеру перед собой', () => { cam.placeFront(); p.dirty = true; });
+      spinner(6, 'Качество', CAM_RES[C.res][0] + 'x' + CAM_RES[C.res][1], () => { C.res = Math.max(0, C.res - 1); cam.applyRes(); }, () => { C.res = Math.min(CAM_RES.length - 1, C.res + 1); cam.applyRes(); });
+      if (C.err) p.text(C.err.slice(0, 48), 370, 745, 16, '#d98080', 'center');
     } else {
       p.text('Монеты: ' + S.coins, 370, row(0) + 39, 36, '#d9b45a', 'center', true);
       pair(1, '+100', () => { S.coins += 100; saveCoins(); p.dirty = true; }, '+1000', () => { S.coins += 1000; saveCoins(); p.dirty = true; });
@@ -875,6 +887,7 @@ export function createGameplay(ctx) {
     }
   });
   menu.group.visible = false;
+  let camSec = -1;
   scene.add(menu.group);
   menu.redraw();
   const MENU_W = 740 / 1900;
@@ -974,6 +987,7 @@ export function createGameplay(ctx) {
     const H0 = hands[0];
     if (H0.btnA && !xPrev) { O.open = !O.open; if (O.open && O.tab === 3) refreshMaps(); playSound('click', 0.25); menu.dirty = true; }
     xPrev = H0.btnA;
+    cam.preUpdate(dt);
     handleGrabs(dt);
     for (const H of hands) if (H.item) H.fist = false;
     updateFly(dt);
@@ -990,6 +1004,8 @@ export function createGameplay(ctx) {
   }
 
   function update(dt) {
+    cam.update(dt);
+    if (O.open && O.tab === 5 && cam.C.rec) { const s = Math.floor(cam.C.recTime); if (s !== camSec) { camSec = s; menu.dirty = true; } }
     // предметы
     for (const it of S.items.slice()) {
       if (it.dead) continue;
@@ -1053,5 +1069,7 @@ export function createGameplay(ctx) {
     preUpdate, update, onMapReady, clearMap, door, dropHand,
     flying: () => O.fly,
     state: S, owner: O, makeItem, burst, explode,
+    camera: cam,
+    cameraRender: () => cam.render([menu.group]),
   };
 }

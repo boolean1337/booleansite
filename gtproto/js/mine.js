@@ -32,9 +32,21 @@ const ZONES = [
   { id: 'emerald', ore: 'emerald', color: [0.24, 0.38, 0.30] },
 ];
 
+// Настраиваемые параметры генерации (всё необязательно, по умолчанию - прежняя шахта)
+export const MINE_PARAMS = [
+  ['size', 'Масштаб карты', 0.5, 2, 0.1, 1],
+  ['chamber', 'Размер залов', 0.5, 1.8, 0.1, 1],
+  ['tunnel', 'Ширина туннелей', 0.6, 1.6, 0.1, 1],
+  ['branches', 'Слепые ответвления', 0, 20, 1, 6],
+  ['density', 'Плотность залежей', 0.2, 3, 0.1, 1],
+  ['rough', 'Неровность стен', 0, 3, 0.1, 1],
+];
+export const mineDefaults = () => Object.fromEntries(MINE_PARAMS.map((p) => [p[0], p[5]]));
+
 export class Mine {
-  constructor(seed = 1337) {
+  constructor(seed = 1337, opts = {}) {
     this.seed = seed | 0;
+    this.opts = { ...mineDefaults(), ...(opts || {}) };
     this.caps = [];       // {a:[x,y,z], b:[x,y,z], r}
     this.zones = [];      // {id, ore, center:[x,y,z], radius, color}
     this.deposits = [];   // {ore, pos:[x,y,z], normal:[x,y,z], zone}
@@ -72,21 +84,22 @@ export class Mine {
         prev = cur;
       }
     };
-    const entry = chamber(0, 0, 0, 5.5, 2.6);
-    const gold = chamber(1, 30, 6, 6, 2.4);
-    const sapph = chamber(2, 56, -14, 6.5, 2.6);
-    const dia = chamber(3, 34, 42, 6.5, 2.6);
-    const emer = chamber(4, 76, 24, 7.5, 3);
-    tunnel(entry.center, gold.center, 2.1);
-    tunnel(gold.center, sapph.center, 2.0);
-    tunnel(entry.center, [10, 0, 26], 2.0); tunnel([10, 0, 26], dia.center, 2.0);
-    tunnel(dia.center, emer.center, 1.9);
-    tunnel(sapph.center, emer.center, 1.9);
-    tunnel(gold.center, dia.center, 1.8);           // перемычка
+    const SZ = this.opts.size, CR = this.opts.chamber, TR = this.opts.tunnel;
+    const entry = chamber(0, 0, 0, 5.5 * CR, 2.6);
+    const gold = chamber(1, 30 * SZ, 6 * SZ, 6 * CR, 2.4);
+    const sapph = chamber(2, 56 * SZ, -14 * SZ, 6.5 * CR, 2.6);
+    const dia = chamber(3, 34 * SZ, 42 * SZ, 6.5 * CR, 2.6);
+    const emer = chamber(4, 76 * SZ, 24 * SZ, 7.5 * CR, 3);
+    tunnel(entry.center, gold.center, 2.1 * TR);
+    tunnel(gold.center, sapph.center, 2.0 * TR);
+    tunnel(entry.center, [10 * SZ, 0, 26 * SZ], 2.0 * TR); tunnel([10 * SZ, 0, 26 * SZ], dia.center, 2.0 * TR);
+    tunnel(dia.center, emer.center, 1.9 * TR);
+    tunnel(sapph.center, emer.center, 1.9 * TR);
+    tunnel(gold.center, dia.center, 1.8 * TR);           // перемычка
     // слепые ответвления
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < Math.round(this.opts.branches); i++) {
       const base = this.zones[Math.floor(r() * this.zones.length)].center, ang = r() * Math.PI * 2, len = 9 + r() * 10;
-      tunnel(base, [base[0] + Math.cos(ang) * len, 0, base[2] + Math.sin(ang) * len], 1.5);
+      tunnel(base, [base[0] + Math.cos(ang) * len, 0, base[2] + Math.sin(ang) * len], 1.5 * TR);
     }
     // границы поля
     let mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
@@ -119,7 +132,7 @@ export class Mine {
       else { const h = clamp(0.5 + 0.5 * (v - m) / k, 0, 1); m = m * (1 - h) + v * h + k * h * (1 - h); }   // гладкий max
     }
     if (!any) return -3;
-    const rough = vnoise(x * 0.3, y * 0.3, z * 0.3, this.seed) * 0.2 + vnoise(x * 0.9, y * 0.9, z * 0.9, this.seed + 9) * 0.05;
+    const rough = (vnoise(x * 0.3, y * 0.3, z * 0.3, this.seed) * 0.2 + vnoise(x * 0.9, y * 0.9, z * 0.9, this.seed + 9) * 0.05) * this.opts.rough;
     m += rough;
     // плоский пол (без шума) и скруглённый стык со стенами: гладкий min
     const fl = y - this.floorY(x, z);
@@ -181,7 +194,7 @@ export class Mine {
     const r = rng(this.seed * 7 + 3), g = [0, 0, 0];
     for (const z of this.zones) {
       if (!z.ore) continue;
-      const want = z.id === 'emerald' ? 12 : 14;
+      const want = Math.max(0, Math.round((z.id === 'emerald' ? 12 : 14) * this.opts.density));
       let tries = 0, placed = 0;
       while (placed < want && tries++ < 400) {
         const ang = r() * Math.PI * 2, el = (r() - 0.25) * 0.9;

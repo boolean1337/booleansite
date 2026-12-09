@@ -163,11 +163,54 @@ export const Store = {
 /* ------------------------------------------------------------------ */
 
 let actx = null;
+const getCtx = () => (actx = actx || new (window.AudioContext || window.webkitAudioContext)());
+
+// map.sounds = { имя: dataURL } - свои звуки карты. Имя встроенного звука (boom, coin, hit...)
+// заменяет его по всей игре. map.ambient = { name, volume } - фоновый луп.
+const customBuf = new Map();
+let customKey = '';
+let ambientNode = null;
+export function setMapSounds(map) {
+  const sounds = (map && map.sounds) || {};
+  const key = Object.keys(sounds).map((k) => k + sounds[k].length).join('|');
+  if (key !== customKey) {
+    customKey = key; customBuf.clear();
+    for (const [name, url] of Object.entries(sounds)) {
+      try {
+        const bin = atob(url.slice(url.indexOf(',') + 1));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const done = (buf) => { customBuf.set(name, buf); if (map.ambient && map.ambient.name === name) startAmbient(map.ambient); };
+        const p = getCtx().decodeAudioData(bytes.buffer, done, () => {});
+        if (p && p.catch) p.catch(() => {});
+      } catch (e) { /* битый файл */ }
+    }
+  }
+  startAmbient(map && map.ambient);
+}
+export function startAmbient(a) {
+  try { if (ambientNode) { ambientNode.src.stop(); ambientNode = null; } } catch (e) { /* уже остановлен */ }
+  if (!a || !a.name || a.name === 'none' || !customBuf.has(a.name)) return;
+  const ctx = getCtx();
+  if (ctx.state === 'suspended') ctx.resume();
+  const src = ctx.createBufferSource(); src.buffer = customBuf.get(a.name); src.loop = true;
+  const g = ctx.createGain(); g.gain.value = Math.max(0, Math.min(1, a.volume ?? 0.4));
+  src.connect(g); g.connect(ctx.destination); src.start();
+  ambientNode = { src };
+}
+export function hasCustomSound(name) { return customBuf.has(name); }
+
 export function playSound(name, volume = 0.25) {
   if (!name || name === 'none') return;
   try {
-    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    actx = getCtx();
     if (actx.state === 'suspended') actx.resume();
+    if (customBuf.has(name)) {
+      const src = actx.createBufferSource(); src.buffer = customBuf.get(name);
+      const g = actx.createGain(); g.gain.value = Math.min(1, volume * 3);
+      src.connect(g); g.connect(actx.destination); src.start();
+      return;
+    }
     const t = actx.currentTime;
     const g = actx.createGain();
     g.connect(actx.destination);

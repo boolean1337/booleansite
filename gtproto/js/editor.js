@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import {
   Store, uid, clone, slug, TEXTURES, SURFACES, SOUNDS, BUTTON_STYLES, ACTION_TYPES,
-  buildBlock, buildButton, buildGuiPanel, newMap, makeObject, playSound,
+  buildBlock, buildButton, buildGuiPanel, newMap, makeObject, playSound, setMapSounds,
 } from './common.js';
+import { Mine, MINE_PARAMS, mineDefaults } from './mine.js';
 
 /* ================================================================== */
 /* DOM-утилиты                                                         */
@@ -33,6 +34,9 @@ let mode = 'move';
 let snap = 0.25;
 let dirty = false;
 let mapList = [];
+let groupMove = false, groupName = '';
+const hiddenGroups = new Set(), collapsed = new Set();
+let selBoxes = [];
 const nodes = new Map();
 
 const TYPE_LABEL = { block: 'блок', spawn: 'спавн', button: 'кнопка', gui: 'gui', maplist: 'карты', dummyspawn: 'манекен', mine: 'шахта', recycler: 'переработчик' };
@@ -110,6 +114,40 @@ function applyT(n, o) {
   n.rotation.set((o.rot[0] || 0) * D2R, (o.rot[1] || 0) * D2R, (o.rot[2] || 0) * D2R, 'XYZ');
 }
 
+/* ---- предпросмотр генерации шахты ---- */
+let mineCell = 1;
+const minePrev = new Map();      // ключ -> { group } | { failed }
+const mineInst = new Map();      // ключ -> Mine (для миникарты и статистики)
+let mineTimer = 0;
+const ORE_HEX = { gold: '#d4a63c', sapphire: '#7c62b0', diamond: '#a8d4dc', emerald: '#4f9a6a' };
+const mineParams = (o) => ({ ...mineDefaults(), ...(o.params || {}) });
+const mineKey = (o) => (o.seed || 1337) + '|' + JSON.stringify(mineParams(o)) + '|' + mineCell;
+function getMine(o) {
+  const k = (o.seed || 1337) + '|' + JSON.stringify(mineParams(o));
+  if (!mineInst.has(k)) { if (mineInst.size > 8) mineInst.delete(mineInst.keys().next().value); mineInst.set(k, new Mine(o.seed || 1337, mineParams(o))); }
+  return mineInst.get(k);
+}
+const markerGeo = new THREE.SphereGeometry(0.28, 8, 6);
+function scheduleMine(o) {
+  clearTimeout(mineTimer);
+  const id = o.id, key = mineKey(o);
+  mineTimer = setTimeout(() => {
+    try {
+      const mine = getMine(o);
+      const g = new THREE.Group();
+      g.add(mine.buildMesh(THREE, mineCell));
+      for (const d of mine.deposits) {
+        const m = new THREE.Mesh(markerGeo, new THREE.MeshBasicMaterial({ color: ORE_HEX[d.ore] || '#ffffff' }));
+        m.position.set(d.pos[0], d.pos[1], d.pos[2]); g.add(m);
+      }
+      if (minePrev.size > 5) minePrev.delete(minePrev.keys().next().value);
+      minePrev.set(key, { group: g });
+    } catch (e) { minePrev.set(key, { failed: true }); console.warn('mine preview', e); }
+    const cur = getObj(id);
+    if (cur && cur.type === 'mine' && mineKey(cur) === key) rebuildNode(cur);
+  }, 280);
+}
+
 function makeNode(o) {
   let n;
   switch (o.type) {
@@ -151,10 +189,16 @@ function makeNode(o) {
     }
     case 'mine': {
       n = new THREE.Group();
-      const m = new THREE.MeshStandardMaterial({ color: '#8a7f73', transparent: true, opacity: 0.55, roughness: 1 });
-      const dome = new THREE.Mesh(new THREE.SphereGeometry(5.5, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2), m);
-      dome.position.y = 0;
-      n.add(dome);
+      const pv = minePrev.get(mineKey(o));
+      if (pv && pv.group) {
+        const g = pv.group.clone();
+        g.traverse((c) => { c.userData.shared = true; });
+        n.add(g);
+      } else {
+        const m = new THREE.MeshStandardMaterial({ color: '#8a7f73', transparent: true, opacity: 0.55, roughness: 1 });
+        n.add(new THREE.Mesh(new THREE.SphereGeometry(5.5, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2), m));
+        if (!pv) scheduleMine(o);
+      }
       applyT(n, o);
       break;
     }
@@ -176,15 +220,16 @@ function makeNode(o) {
 
 function rebuildNode(o) {
   const old = nodes.get(o.id);
-  if (old) { root.remove(old); old.traverse((c) => { if (c.geometry) c.geometry.dispose(); }); }
+  if (old) { root.remove(old); old.traverse((c) => { if (c.geometry && !c.userData.shared) c.geometry.dispose(); }); }
   const n = makeNode(o);
+  if (o.group && hiddenGroups.has(o.group)) n.visible = false;
   root.add(n);
   nodes.set(o.id, n);
-  if (o.id === sel) updateSelBox();
+  if (o.id === sel || (groupMove && o.group === groupName)) updateSelBox();
 }
 
 function rebuildAll() {
-  for (const n of nodes.values()) { root.remove(n); n.traverse((c) => { if (c.geometry) c.geometry.dispose(); }); }
+  for (const n of nodes.values()) { root.remove(n); n.traverse((c) => { if (c.geometry && !c.userData.shared) c.geometry.dispose(); }); }
   nodes.clear();
   if (!map) return;
   for (const o of map.objects) rebuildNode(o);
@@ -200,18 +245,23 @@ function applyMapLook() {
 }
 
 /* ---- выделение ---- */
-let selBox = null;
 function updateSelBox() {
-  if (selBox) { scene.remove(selBox); selBox.dispose && selBox.dispose(); selBox = null; }
-  const n = sel && nodes.get(sel);
-  if (!n) return;
-  selBox = new THREE.BoxHelper(n, '#e8edf1');
-  selBox.material.depthTest = false; selBox.renderOrder = 998;
-  scene.add(selBox);
+  for (const b of selBoxes) { scene.remove(b); b.dispose && b.dispose(); }
+  selBoxes = [];
+  const ids = groupMove && sel ? map.objects.filter((o) => o.group === groupName).map((o) => o.id) : sel ? [sel] : [];
+  for (const id of ids) {
+    const n = nodes.get(id);
+    if (!n) continue;
+    const b = new THREE.BoxHelper(n, id === sel ? '#e8edf1' : '#8fa6ba');
+    b.material.depthTest = false; b.renderOrder = 998;
+    scene.add(b); selBoxes.push(b);
+  }
 }
 
 function select(id) {
   sel = id;
+  const so = id && getObj(id);
+  if (!(groupMove && so && so.group === groupName)) groupMove = false;
   updateSelBox();
   refreshList(); refreshProps();
 }
@@ -290,7 +340,11 @@ function pickGizmo(e) {
 function pickObject(e) {
   ray.setFromCamera(ndc(e), camera);
   const hits = ray.intersectObjects([...nodes.values()], true);
-  for (const h of hits) if (h.object.userData.objId && h.object.visible) return h.object.userData.objId;
+  for (const h of hits) {
+    let v = h.object.userData.objId && h.object.visible, p = h.object.parent;
+    while (v && p && p !== root) { if (!p.visible) v = false; p = p.parent; }
+    if (v) return h.object.userData.objId;
+  }
   return null;
 }
 
@@ -303,6 +357,7 @@ function startDrag(e, g) {
   drag = {
     mode: g.mode, axis: g.axis, x0: e.clientX, y0: e.clientY, dir, len2: Math.max(1e-3, dir.lengthSq()),
     pos: o.pos.slice(), size: o.size ? o.size.slice() : null, rot: o.rot.slice(),
+    members: groupMove ? map.objects.filter((m) => m.group === groupName && m.id !== o.id).map((m) => ({ o: m, pos: m.pos.slice() })) : [],
   };
   touch();
 }
@@ -313,6 +368,8 @@ function doDrag(e) {
   if (drag.mode === 'move') {
     const f = (mx * drag.dir.x + my * drag.dir.y) / drag.len2;
     o.pos[drag.axis] = r3(snapV(drag.pos[drag.axis] + f));
+    const dv = o.pos[drag.axis] - drag.pos[drag.axis];
+    for (const m of drag.members) { m.o.pos[drag.axis] = r3(m.pos[drag.axis] + dv); rebuildNode(m.o); }
   } else if (drag.mode === 'scale' && o.size) {
     const f = (mx * drag.dir.x + my * drag.dir.y) / drag.len2;
     o.size[drag.axis] = r3(Math.max(0.05, snapV(drag.size[drag.axis] + f * 2)));
@@ -418,7 +475,7 @@ function loop(t) {
   applyCam();
   camera.updateMatrixWorld();
   updateGizmo();
-  if (selBox) selBox.update();
+  for (const b of selBoxes) b.update();
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
 }
@@ -433,15 +490,61 @@ const ADD = [
 ];
 for (const [t, label] of ADD) $('addGrid').append(el('button', { onclick: () => addObject(t) }, label));
 
+function selectGroup(g) {
+  const list = map.objects.filter((o) => o.group === g);
+  if (!list.length) return;
+  groupName = g; groupMove = true; sel = list[0].id;
+  updateSelBox(); refreshList(); refreshProps();
+}
+
 function refreshList() {
   const box = $('objList');
   box.textContent = '';
   if (!map) return;
+  const mk = (o, ind) => el('div', { class: 'item' + (o.id === sel ? ' sel' : '') + (o.visible === false ? ' hid' : ''), style: ind ? 'padding-left:22px' : '', onclick: () => select(o.id) },
+    el('span', { class: 't' }, TYPE_LABEL[o.type] || o.type), el('span', { class: 'n' }, o.name || '(без имени)'));
+  const groups = new Map();
   for (const o of map.objects) {
-    const hidden = o.visible === false;
-    box.append(el('div', { class: 'item' + (o.id === sel ? ' sel' : '') + (hidden ? ' hid' : ''), onclick: () => select(o.id) },
-      el('span', { class: 't' }, TYPE_LABEL[o.type] || o.type), el('span', { class: 'n' }, o.name || '(без имени)')));
+    if (o.group) { if (!groups.has(o.group)) groups.set(o.group, []); groups.get(o.group).push(o); } else box.append(mk(o, false));
   }
+  for (const [g, list] of groups) {
+    const open = !collapsed.has(g);
+    box.append(el('div', { class: 'item grp' + (groupMove && groupName === g ? ' sel' : '') },
+      el('span', { class: 't', onclick: () => { if (open) collapsed.add(g); else collapsed.delete(g); refreshList(); } }, open ? '[-]' : '[+]'),
+      el('span', { class: 'n', onclick: () => selectGroup(g) }, g + ' (' + list.length + ')'),
+      el('button', { class: 'small gb', title: 'Скрыть/показать в редакторе', onclick: () => { if (hiddenGroups.has(g)) hiddenGroups.delete(g); else hiddenGroups.add(g); list.forEach(rebuildNode); refreshList(); } }, hiddenGroups.has(g) ? 'показать' : 'скрыть')));
+    if (open) for (const o of list) box.append(mk(o, true));
+  }
+}
+
+function duplicateGroup() {
+  const list = map.objects.filter((o) => o.group === groupName);
+  if (!list.length) return;
+  let ng = groupName + ' 2', i = 2;
+  while (map.objects.some((x) => x.group === ng)) ng = groupName + ' ' + (++i);
+  touch();
+  let first = null;
+  for (const o of list) {
+    const c = clone(o);
+    c.id = uid(o.type[0]); c.group = ng;
+    c.pos[0] = r3(c.pos[0] + (snap || 0.5) * 4);
+    let name = o.name, k = 2;
+    while (map.objects.some((x) => x.name === name + ' ' + k)) k++;
+    c.name = name + ' ' + k;
+    map.objects.push(c); rebuildNode(c);
+    first = first || c;
+  }
+  commit();
+  selectGroup(ng);
+}
+
+function deleteGroup() {
+  const g = groupName;
+  touch();
+  for (const o of map.objects.filter((x) => x.group === g)) { const n = nodes.get(o.id); if (n) { root.remove(n); nodes.delete(o.id); } }
+  map.objects = map.objects.filter((o) => o.group !== g);
+  commit();
+  groupMove = false; select(null);
 }
 
 function placePoint() {
@@ -554,13 +657,11 @@ function afterEdit() {
   if (o) rebuildNode(o);
   refreshListNames();
 }
-function refreshListNames() {
-  const items = $('objList').children;
-  map.objects.forEach((o, i) => { if (items[i]) { items[i].querySelector('.n').textContent = o.name || '(без имени)'; items[i].classList.toggle('hid', o.visible === false); } });
-}
+function refreshListNames() { refreshList(); }
 function refreshPropValues() { valueRefreshers.forEach((f) => f()); }
 
 /* ---- действия кнопок ---- */
+const soundList = () => [...new Set([...SOUNDS, ...Object.keys((map && map.sounds) || {})])];
 const TARGET_KINDS = {
   toggle: ['block', 'button', 'gui', 'maplist'], show: ['block', 'button', 'gui', 'maplist'], hide: ['block', 'button', 'gui', 'maplist'],
   setColor: ['block'], openGui: ['gui', 'maplist'], closeGui: ['gui', 'maplist'], toggleGui: ['gui', 'maplist'],
@@ -570,8 +671,9 @@ const TARGET_KINDS = {
 
 function targetOptions(type) {
   const kinds = TARGET_KINDS[type] || [];
-  if (kinds[0] === 'door') return [...new Set(map.objects.filter((o) => o.type === 'block' && o.door && o.name).map((o) => o.name))];
-  const names = [...new Set(map.objects.filter((o) => kinds.includes(o.type) && o.name).map((o) => o.name))];
+  if (kinds[0] === 'door') { const d = map.objects.filter((o) => o.type === 'block' && o.door); return [...new Set([...d.filter((o) => o.name).map((o) => o.name), ...d.filter((o) => o.group).map((o) => o.group)])]; }
+  const hit = map.objects.filter((o) => kinds.includes(o.type));
+  const names = [...new Set([...hit.filter((o) => o.name).map((o) => o.name), ...hit.filter((o) => o.group).map((o) => o.group)])];
   return names;
 }
 
@@ -589,7 +691,7 @@ function actionsEditor(list, rerender) {
     let extra = null;
     if (kind === 'value') {
       extra = el('select');
-      SOUNDS.forEach((s) => extra.append(el('option', { value: s }, s)));
+      soundList().forEach((s) => extra.append(el('option', { value: s }, s)));
       extra.value = a.value || 'click';
       extra.addEventListener('change', () => { touch(); a.value = extra.value; if (a.value !== 'none') playSound(a.value); });
     } else if (kind === 'map') {
@@ -632,6 +734,22 @@ function refreshProps() {
 
   const s = el('div', { class: 'sect' });
   s.append(textRow('Имя', o, 'name'));
+  {
+    const gi = el('input', { type: 'text', value: o.group || '', list: 'grpList', placeholder: '(нет)' });
+    const dl = el('datalist', { id: 'grpList' });
+    [...new Set(map.objects.map((x) => x.group).filter(Boolean))].forEach((g) => dl.append(el('option', { value: g })));
+    gi.addEventListener('change', () => { touch(); const v = gi.value.trim(); if (v) o.group = v; else delete o.group; groupMove = false; rebuildNode(o); refreshList(); refreshProps(); });
+    s.append(row('Группа', gi), dl);
+    if (o.group) {
+      const n = map.objects.filter((x) => x.group === o.group).length;
+      s.append(el('div', { class: 'hint' }, 'В группе ' + n + '. Действия кнопок могут целиться в имя группы: сработают на все её объекты.'));
+      const mv = el('input', { type: 'checkbox' }); mv.checked = groupMove && groupName === o.group;
+      mv.addEventListener('change', () => { if (mv.checked) { groupName = o.group; groupMove = true; } else groupMove = false; updateSelBox(); refreshList(); });
+      s.append(row('Двигать всю', mv));
+      groupName = groupMove ? groupName : o.group;
+      s.append(el('div', { class: 'inl' }, el('button', { class: 'small', onclick: () => { groupName = o.group; duplicateGroup(); } }, 'Копия группы'), el('button', { class: 'small danger', onclick: () => { groupName = o.group; if (confirm('Удалить всю группу?')) deleteGroup(); } }, 'Удалить группу')));
+    }
+  }
   box.append(s);
 
   const t = el('div', { class: 'sect' });
@@ -678,9 +796,27 @@ function refreshProps() {
 
   if (o.type === 'mine') {
     const m = el('div', { class: 'sect' });
-    m.append(el('div', { class: 'hint' }, 'Процедурная пещера в координатах карты (центр у входа в 0,0,0). Одинаковый seed - одинаковая шахта. Залежи: золото, сапфиры, алмазы, изумруды по зонам. Ставь рядом "Переработчик".'));
-    m.append(numRow('Seed', o, 'seed', 1, 1));
+    m.append(el('div', { class: 'hint' }, 'Процедурная пещера в координатах карты (центр у входа в 0,0,0). Одинаковые seed и параметры дают одинаковую шахту. Ставь рядом "Переработчик".'));
+    const cvm = el('canvas', { width: 288, height: 210, style: 'width:100%;background:#14171a;border:1px solid var(--line)' });
+    const stat = el('div', { class: 'hint' });
+    const redraw = () => { try { drawMineMap(cvm, stat, getMine(o)); } catch (e) { stat.textContent = 'ошибка: ' + e.message; } };
+    m.append(cvm, stat);
+    m.append(row('Seed', numInput(() => (o.seed || 1337), (v) => { o.seed = Math.max(1, Math.round(v)); redraw(); }, 1, 1)));
+    m.append(el('div', { class: 'inl' },
+      el('button', { class: 'small', onclick: () => { touch(); o.seed = 1 + Math.floor(Math.random() * 99999); rebuildNode(o); refreshProps(); } }, 'Случайный seed'),
+      el('button', { class: 'small', onclick: () => { touch(); delete o.params; rebuildNode(o); refreshProps(); } }, 'Сбросить параметры')));
+    const def = mineDefaults();
+    for (const [k, label, mn, mx, st] of MINE_PARAMS) {
+      m.append(row(label, numInput(() => (o.params && o.params[k] !== undefined ? o.params[k] : def[k]), (v) => { o.params = o.params || {}; o.params[k] = Math.min(mx, Math.max(mn, v)); redraw(); }, st, mn)));
+    }
+    const det = el('select');
+    [['1', 'Быстрое (1 м)'], ['0.5', 'Точное (0.5 м, как в игре)']].forEach(([v, t]) => det.append(el('option', { value: v }, t)));
+    det.value = String(mineCell);
+    det.addEventListener('change', () => { mineCell = parseFloat(det.value); rebuildNode(o); });
+    m.append(row('Превью', det));
+    m.append(el('div', { class: 'hint' }, 'Цветные шарики в 3D - будущие залежи. Серое - пока строится превью.'));
     box.append(m);
+    redraw();
   }
   if (o.type === 'recycler') {
     box.append(el('div', { class: 'sect hint' }, 'Руда в воронку превращается в монеты. На экране спереди за монеты покупаются предметы. Поворот Y - куда смотрит экран.'));
@@ -691,7 +827,7 @@ function refreshProps() {
     m.append(selectRow('Вид', o, 'style', BUTTON_STYLES));
     m.append(colorRow('Цвет', o, 'color'));
     m.append(textRow('Подпись', o, 'label'));
-    m.append(selectRow('Звук', o, 'sound', SOUNDS, () => { if (o.sound !== 'none') playSound(o.sound); }));
+    m.append(selectRow('Звук', o, 'sound', soundList(), () => { if (o.sound !== 'none') playSound(o.sound); }));
     m.append(checkRow('Видима', o, 'visible', true));
     box.append(m);
     const a = el('div', { class: 'sect' });
@@ -751,6 +887,23 @@ function refreshProps() {
   box.append(f);
 }
 
+function drawMineMap(cv, stat, mine) {
+  const c = cv.getContext('2d'), W = cv.width, H = cv.height;
+  c.fillStyle = '#14171a'; c.fillRect(0, 0, W, H);
+  const { mn, mx } = mine.bounds;
+  const k = Math.min((W - 16) / (mx[0] - mn[0]), (H - 16) / (mx[2] - mn[2]));
+  const ox = (W - (mx[0] - mn[0]) * k) / 2, oz = (H - (mx[2] - mn[2]) * k) / 2;
+  const X = (x) => ox + (x - mn[0]) * k, Z = (z) => oz + (z - mn[2]) * k;
+  c.lineCap = 'round'; c.strokeStyle = '#4a535b';
+  for (const cp of mine.caps) { c.lineWidth = Math.max(2, cp.r * 2 * k * 0.8); c.beginPath(); c.moveTo(X(cp.a[0]), Z(cp.a[2])); c.lineTo(X(cp.b[0]), Z(cp.b[2])); c.stroke(); }
+  c.lineWidth = 1;
+  for (const z of mine.zones) { c.strokeStyle = ORE_HEX[z.ore] || '#8f98a1'; c.beginPath(); c.arc(X(z.center[0]), Z(z.center[2]), z.radius * k, 0, 6.283); c.stroke(); }
+  const cnt = {};
+  for (const d of mine.deposits) { c.fillStyle = ORE_HEX[d.ore] || '#fff'; c.fillRect(X(d.pos[0]) - 2, Z(d.pos[2]) - 2, 4, 4); cnt[d.ore] = (cnt[d.ore] || 0) + 1; }
+  c.fillStyle = '#e8edf1'; c.beginPath(); c.arc(X(0), Z(0), 3, 0, 6.283); c.fill();
+  stat.textContent = 'Залежей: ' + mine.deposits.length + ' (' + Object.entries(cnt).map(([a, n]) => a + ' ' + n).join(', ') + '). Размер: ' + Math.round(mx[0] - mn[0]) + 'x' + Math.round(mx[2] - mn[2]) + ' м.';
+}
+
 function numRow(label, obj, key, step, min) {
   return row(label, numInput(() => (obj[key] ?? 1), (v) => { obj[key] = v; }, step, min));
 }
@@ -793,6 +946,35 @@ function refreshMapProps() {
     toast('Текстура добавлена: ' + name);
   });
   b.append(file, el('button', { class: 'small', onclick: () => file.click() }, '+ Загрузить картинку'));
+
+  b.append(el('div', { class: 'hint' }, 'Свои звуки (mp3/ogg/wav до 600 КБ). Если назвать файл как встроенный (click, beep, pop, chime, thud, buzz, hit, boom, coin, fuse, engine, grind), он заменит его во всей игре. Остальные имена доступны в списках звуков кнопок.'));
+  Object.keys(map.sounds || {}).forEach((n) => b.append(el('div', { class: 'tex' },
+    el('span', {}, n + (SOUNDS.includes(n) || ['fuse', 'engine', 'grind'].includes(n) ? ' (замена)' : '')),
+    el('button', { class: 'small', onclick: () => playSound(n, 0.3) }, '>'),
+    el('button', { class: 'small danger', onclick: () => { delete map.sounds[n]; if (map.ambient && map.ambient.name === n) map.ambient = { name: 'none', volume: 0.4 }; setMapSounds(map); setDirty(true); refreshMapProps(); refreshProps(); } }, 'x'))));
+  const sfile = el('input', { type: 'file', accept: 'audio/*', hidden: true });
+  sfile.addEventListener('change', () => {
+    const f = sfile.files[0]; if (!f) return;
+    if (f.size > 600 * 1024) { toast('Файл больше 600 КБ'); return; }
+    const rd = new FileReader();
+    rd.onload = () => {
+      const name = slug(f.name.replace(/\.[^.]+$/, '')) || 'sound';
+      map.sounds = map.sounds || {};
+      map.sounds[name] = rd.result;
+      setMapSounds(map); setDirty(true); refreshMapProps(); refreshProps();
+      toast('Звук добавлен: ' + name); setTimeout(() => playSound(name, 0.3), 300);
+    };
+    rd.readAsDataURL(f);
+    sfile.value = '';
+  });
+  b.append(sfile, el('button', { class: 'small', onclick: () => sfile.click() }, '+ Загрузить звук'));
+  const amb = map.ambient || (map.ambient = { name: 'none', volume: 0.4 });
+  const asel = el('select');
+  ['none', ...Object.keys(map.sounds || {})].forEach((n) => asel.append(el('option', { value: n }, n === 'none' ? 'нет' : n)));
+  asel.value = amb.name || 'none';
+  asel.addEventListener('change', () => { amb.name = asel.value; setMapSounds(map); setDirty(true); });
+  b.append(row('Фоновый звук', asel));
+  b.append(nm('Громкость фона', () => amb.volume ?? 0.4, (v) => { amb.volume = Math.min(1, Math.max(0, v)); setMapSounds(map); }, 0.1, 0));
 }
 
 function shrinkImage(file, max) {
@@ -828,6 +1010,8 @@ async function openMap(id) {
   if (!m) { toast('Карта не найдена'); return; }
   map = m;
   map.textures = map.textures || {};
+  map.sounds = map.sounds || {};
+  setMapSounds(map);
   map.light = map.light || { ambient: 0.85, sun: 0.9 };
   map.fog = map.fog || { color: map.sky.bottom, near: 30, far: 140 };
   if (map.killY === undefined) map.killY = -40;
@@ -945,4 +1129,4 @@ addEventListener('beforeunload', (e) => { if (dirty) { e.preventDefault(); e.ret
   requestAnimationFrame(loop);
 })();
 
-window.__ed = { get map() { return map; }, select, addObject, save };
+window.__ed = { get map() { return map; }, select, addObject, save, selectGroup, duplicateGroup, deleteGroup, refreshList, refreshMapProps, get groupMove() { return groupMove; } };

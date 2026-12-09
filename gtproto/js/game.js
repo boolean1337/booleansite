@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Store, playSound, buildBlock, buildButton, buildGuiPanel, getTexture } from './common.js';
+import { Store, playSound, setMapSounds, buildBlock, buildButton, buildGuiPanel, getTexture } from './common.js';
 import { World } from './world.js';
 import { Avatar, buildArmPiece, buildHeadPiece } from './avatar.js';
 import { Mine } from './mine.js';
@@ -1542,10 +1542,11 @@ function makeSky(top, bottom) {
   return new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false }));
 }
 
-function register(name, entry) {
+function register(name, entry, group) {
   if (!name) return;
   if (!byName.has(name)) byName.set(name, []);
   byName.get(name).push(entry);
+  if (group && group !== name) { if (!byName.has(group)) byName.set(group, []); byName.get(group).push(entry); }   // группа - тоже адрес
 }
 
 function applyTransform(node, o) {
@@ -1571,6 +1572,7 @@ export async function loadMap(id) {
     if (skyMesh) { scene.remove(skyMesh); skyMesh = null; }
     buttons = []; guis = []; spawns = []; dummySpawns = []; byName.clear();
     currentMap = map;
+    setMapSounds(map);
 
     skyMesh = makeSky(map.sky.top, map.sky.bottom);
     scene.add(skyMesh);
@@ -1592,12 +1594,12 @@ export async function loadMap(id) {
           mesh.visible = o.visible !== false;
           mapRoot.add(mesh);
           blocks.push({ ...o, visible: o.visible !== false });
-          register(o.name, { kind: 'block', o, node: mesh });
+          register(o.name, { kind: 'block', o, node: mesh }, o.group);
           nodeById.set(o.id, mesh);
           break;
         }
         case 'mine': {
-          mine = new Mine(o.seed || 1337);
+          mine = new Mine(o.seed || 1337, o.params);
           mapRoot.add(mine.buildMesh(THREE));
           break;
         }
@@ -1611,7 +1613,7 @@ export async function loadMap(id) {
           mapRoot.add(built.group);
           built.group.updateMatrixWorld(true);
           buttons.push({ o, built, group: built.group, inv: built.group.matrixWorld.clone().invert(), depth: 0, pressed: false, cd: 0 });
-          register(o.name, { kind: 'button', o, node: built.group });
+          register(o.name, { kind: 'button', o, node: built.group }, o.group);
           break;
         }
         case 'gui': case 'maplist': {
@@ -1626,7 +1628,7 @@ export async function loadMap(id) {
           mapRoot.add(panel.group);
           panel.group.updateMatrixWorld(true);
           guis.push({ o, panel, group: panel.group, buttons: def.buttons, inv: panel.group.matrixWorld.clone().invert(), down: new Set() });
-          register(o.name, { kind: 'gui', o, node: panel.group });
+          register(o.name, { kind: 'gui', o, node: panel.group }, o.group);
           break;
         }
         default: break;
@@ -1697,6 +1699,7 @@ function frame() {
 
   if (skyMesh) skyMesh.position.copy(headWorld);
   renderer.render(scene, camera);
+  if (gp) gp.cameraRender();
 }
 
 gp = createGameplay({
@@ -1729,6 +1732,7 @@ renderer.xr.addEventListener('sessionstart', () => {
   respawn();
 });
 renderer.xr.addEventListener('sessionend', () => {
+  if (gp) setTimeout(() => gp.camera.flush(true), 300);
   inXR = false; overlay.style.display = ''; hudMap.style.display = '';
   respawn();
 });
