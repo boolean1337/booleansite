@@ -512,7 +512,7 @@ export function createGameplay(ctx) {
   function handsPush(it) {
     for (let h = 0; h < 2; h++) {
       const H = hands[h];
-      if (!H.tracked || H.item || H.squeeze > 0.3 || H.itemGrabbing) continue;   // тянется схватить: не отпихиваем
+      if (!H.tracked || H.item || H.squeeze > 0.3 || H.itemGrabbing || it.key === 'backpack') continue;   // тянется схватить: не отпихиваем
       for (const sp of it.shape) {
         _r.set(sp[0], sp[1], sp[2]).applyQuaternion(it.mesh.quaternion);
         _w.copy(it.pos).add(_r);

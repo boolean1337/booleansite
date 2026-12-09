@@ -217,7 +217,7 @@ function haptic(h, strength = 0.4, ms = 40) {
 const tmpP = [0, 0, 0];
 const _headL = new THREE.Vector3();
 
-function sweepHand(H, target, out) {
+function sweepHand(H, target, out, radius) {
   // Двигаем сферу от прошлой позиции к цели шагами, чтобы не пролетать сквозь тонкие блоки.
   const last = H.last;
   const dx = target[0] - last[0], dy = target[1] - last[1], dz = target[2] - last[2];
@@ -227,10 +227,70 @@ function sweepHand(H, target, out) {
   let hit = false;
   for (let s = 1; s <= steps; s++) {
     p[0] += dx / steps; p[1] += dy / steps; p[2] += dz / steps;
-    if (world.resolveSphere(p, CFG.HAND_R * playerScale)) hit = true;
+    if (world.resolveSphere(p, radius)) hit = true;
   }
   out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
   return hit;
+}
+
+const contactList = [];
+// Один "щуп" (ладонь или сфера формы предмета): упор в поверхность двигает игрока.
+function probeStep(H, pr, radius, extraReach, h, dt, headL, S) {
+  const target = [P.x + pr.local.x, P.y + pr.local.y, P.z + pr.local.z];
+  if (!pr.last) pr.last = target.slice();
+  const out = [0, 0, 0];
+  const hit = sweepHand(pr, target, out, radius * S);
+  const was = !!pr.touching;
+  const sweepNormal = hit ? world.lastNormal.slice() : null;
+  const sweepSurface = hit && world.lastCollider ? world.lastCollider.surface : 'normal';
+  const endpoint = target.slice();
+  const endpointTouch = world.resolveSphere(endpoint, (radius + 0.01) * S);
+  const endpointNormal = endpointTouch ? world.lastNormal.slice() : null;
+  const endpointSurface = endpointTouch && world.lastCollider ? world.lastCollider.surface : 'normal';
+  if (endpointTouch) {
+    pr.normal.set(endpointNormal[0], endpointNormal[1], endpointNormal[2]);
+    pr.surface = endpointSurface;
+  } else if (!was && hit) {
+    pr.normal.set(sweepNormal[0], sweepNormal[1], sweepNormal[2]);
+    pr.surface = sweepSurface;
+  }
+  let contacted = false;
+  if (hit || endpointTouch || was) {
+    const anchor = was ? pr.last : endpointTouch ? endpoint : out;
+    let dx = was ? pr.last[0] - target[0] : anchor[0] - target[0];
+    let dy = was ? pr.last[1] - target[1] : anchor[1] - target[1];
+    let dz = was ? pr.last[2] - target[2] : anchor[2] - target[2];
+    const moved = dx * dx + dy * dy + dz * dz > 1e-9;
+    // щуп почти неподвижен относительно тела: не тянет (нет залипания и дрожи), только держит от проваливания
+    const still = pr.hasPrev && pr.local.distanceTo(pr.prevLocal) / Math.max(dt, 1e-4) < 0.3 * S;
+    if (was && still) {
+      const dn = Math.max(0, dx * pr.normal.x + dy * pr.normal.y + dz * pr.normal.z);
+      dx = pr.normal.x * dn; dy = pr.normal.y * dn; dz = pr.normal.z * dn;
+      if (endpointTouch && pr.normal.y > 0.5) { H.supporting = true; H.normal.copy(pr.normal); }
+    } else if (pr.surface === 'slippery') {
+      const dn = dx * pr.normal.x + dy * pr.normal.y + dz * pr.normal.z;
+      dx = pr.normal.x * dn; dy = pr.normal.y * dn; dz = pr.normal.z * dn;
+    } else if (pr.surface === 'bouncy') {
+      dx *= 2.1; dy *= 2.1; dz *= 2.1;
+    }
+    P.x += dx; P.y += dy; P.z += dz;
+    const shoulder = _v.set(h === 0 ? -0.175 : 0.175, -0.21, 0)
+      .applyAxisAngle(ragdollAxis, _eul.setFromQuaternion(camera.quaternion, 'YXZ').y)
+      .add(P)
+      .add(headL);
+    const reach = Math.hypot(shoulder.x - anchor[0], shoulder.y - anchor[1], shoulder.z - anchor[2]);
+    const touching = endpointTouch && reach <= CFG.HAND_REACH + extraReach && (pr.surface !== 'slippery' || moved);
+    pr.touching = touching;
+    pr.contact = touching && !(was && still);
+    if (pr.contact) { contacted = true; contactList.push(pr); }
+    if (!was && (hit || endpointTouch) && S_time - (H.hapT || -9) > 0.15) { haptic(h, 0.35, 30); H.hapT = S_time; }
+  } else {
+    pr.contact = false; pr.touching = false;
+  }
+  pr.last = out.slice();
+  pr.prevLocal.copy(pr.local);
+  pr.hasPrev = true;
+  return contacted;
 }
 
 let S_time = 0;
@@ -246,73 +306,31 @@ function physics(dt) {
   let anyContact = false;
   const beforeHands = P.clone();
 
+  contactList.length = 0;
   if (inXR) {
     for (let h = 0; h < 2; h++) {
       const H = hands[h];
-      if (!H.tracked) { H.contact = false; H.last = null; H.hasPrev = false; continue; }
-      const target = [P.x + H.local.x, P.y + H.local.y, P.z + H.local.z];
-      if (!H.last) H.last = target.slice();
-      const out = [0, 0, 0];
-      const hit = sweepHand(H, target, out);
-      const was = H.contact;
-      const sweepNormal = hit ? world.lastNormal.slice() : null;
-      const sweepSurface = hit && world.lastCollider ? world.lastCollider.surface : 'normal';
-      const endpoint = target.slice();
-      const endpointTouch = world.resolveSphere(endpoint, (CFG.HAND_R + 0.01) * S);
-      const endpointNormal = endpointTouch ? world.lastNormal.slice() : null;
-      const endpointSurface = endpointTouch && world.lastCollider ? world.lastCollider.surface : 'normal';
-      if (endpointTouch) {
-        H.normal.set(endpointNormal[0], endpointNormal[1], endpointNormal[2]);
-        H.surface = endpointSurface;
-      } else if (!was && hit) {
-        H.normal.set(sweepNormal[0], sweepNormal[1], sweepNormal[2]);
-        H.surface = sweepSurface;
+      H.supporting = false;
+      if (!H.tracked) { H.contact = false; H.touching = false; H.last = null; H.hasPrev = false; if (H.probes) H.probes.length = 0; continue; }
+      if (probeStep(H, H, CFG.HAND_R, 0, h, dt, headL, S)) anyContact = true;
+      // предмет в руке - продолжение руки: каждая сфера его формы ведёт себя как ладонь
+      const ex = H.extra || [];
+      H.probes = H.probes || [];
+      while (H.probes.length > ex.length) H.probes.pop();
+      for (let i = 0; i < ex.length; i++) {
+        let pr = H.probes[i];
+        if (!pr) pr = H.probes[i] = { local: new THREE.Vector3(), prevLocal: new THREE.Vector3(), last: null, hasPrev: false, contact: false, touching: false, normal: new THREE.Vector3(0, 1, 0), surface: 'normal' };
+        pr.local.set(H.local.x + ex[i][0], H.local.y + ex[i][1], H.local.z + ex[i][2]);
+        if (probeStep(H, pr, ex[i][3], 0.9, h, dt, headL, S)) anyContact = true;
       }
-      if (hit || endpointTouch || was) {
-        const anchor = was ? H.last : endpointTouch ? endpoint : out;
-        let dx = was ? H.last[0] - target[0] : anchor[0] - target[0];
-        let dy = was ? H.last[1] - target[1] : anchor[1] - target[1];
-        let dz = was ? H.last[2] - target[2] : anchor[2] - target[2];
-        const moved = dx * dx + dy * dy + dz * dz > 1e-9;
-        // рука почти неподвижна относительно тела: она ничего не толкает (нет залипания и дрожи)
-        const still = H.hasPrev && H.local.distanceTo(H.prevLocal) / Math.max(dt, 1e-4) < 0.3 * S;
-        if (was && still) { dx = 0; dy = 0; dz = 0; }
-        if (H.surface === 'slippery') {
-          const dn = dx * H.normal.x + dy * H.normal.y + dz * H.normal.z;
-          dx = H.normal.x * dn; dy = H.normal.y * dn; dz = H.normal.z * dn;
-        } else if (H.surface === 'bouncy') {
-          dx *= 2.1; dy *= 2.1; dz *= 2.1;
-        }
-        P.x += dx; P.y += dy; P.z += dz;
-        const shoulder = _v.set(h === 0 ? -0.175 : 0.175, -0.21, 0)
-          .applyAxisAngle(ragdollAxis, _eul.setFromQuaternion(camera.quaternion, 'YXZ').y)
-          .add(P)
-          .add(headL);
-        const reach = Math.hypot(shoulder.x - anchor[0], shoulder.y - anchor[1], shoulder.z - anchor[2]);
-        H.contact = endpointTouch && reach <= CFG.HAND_REACH && (H.surface !== 'slippery' || moved) && !(was && still);
-        if (H.contact) anyContact = true;
-        if (!was && (hit || endpointTouch) && S_time - (H.hapT || -9) > 0.15) { haptic(h, 0.35, 30); H.hapT = S_time; }
-      } else {
-        H.contact = false;
-      }
-      H.last = out.slice();
-      H.prevLocal.copy(H.local);
-      H.hasPrev = true;
     }
   }
-
-  // предмет в руке толкается от мира как продолжение руки
-  let itemTouch = false;
+  // рука стоит на поверхности без движения: опора без залипания, трение об пол
   for (const H of hands) {
-    if (!inXR || !H.tracked || !H.extra || !H.extra.length) continue;
-    for (const e of H.extra) {
-      const p = [P.x + H.local.x + e[0], P.y + H.local.y + e[1], P.z + H.local.z + e[2]];
-      const p0 = p.slice();
-      if (world.resolveSphere(p, e[3])) {
-        P.x += p[0] - p0[0]; P.y += p[1] - p0[1]; P.z += p[2] - p0[2];
-        itemTouch = true;
-      }
-    }
+    if (!H.supporting) continue;
+    const into = V.dot(H.normal);
+    if (into < 0) V.addScaledVector(H.normal, -into);
+    if (H.normal.y > 0.5) { const f = Math.exp(-10 * dt); V.x *= f; V.z *= f; }
   }
 
   const sample = _v2.set(P.x - beforeHands.x, P.y - beforeHands.y, P.z - beforeHands.z).divideScalar(Math.max(dt, 1e-4));
@@ -322,15 +340,14 @@ function physics(dt) {
   pushIndex = (pushIndex + 1) % CFG.PUSH_HISTORY;
 
   if (anyContact) {
-    for (const H of hands) {
-      if (!H.contact) continue;
-      const into = V.dot(H.normal);
-      if (into < 0) V.addScaledVector(H.normal, -into);
+    for (const c of contactList) {
+      const into = V.dot(c.normal);
+      if (into < 0) V.addScaledVector(c.normal, -into);
     }
-    const gripped = hands.some((H) => H.contact && H.surface !== 'slippery');
+    const gripped = contactList.some((c) => c.surface !== 'slippery');
     if (gripped && pushAverage.length() > CFG.PUSH_LIMIT) {
       _v3.copy(pushAverage).multiplyScalar(CFG.LAUNCH_MULT);
-      if (hands.some((H) => H.contact && H.surface === 'bouncy')) _v3.multiplyScalar(1.25);
+      if (contactList.some((c) => c.surface === 'bouncy')) _v3.multiplyScalar(1.25);
       V.lerp(_v3, 0.85);
       if (V.length() > CFG.PUSH_MAX_SPEED) V.setLength(CFG.PUSH_MAX_SPEED);
     }
@@ -346,7 +363,7 @@ function physics(dt) {
     if (V.length() > CFG.MAX_SPEED) V.setLength(CFG.MAX_SPEED);
     P.addScaledVector(V, dt);
   }
-  hadContact = anyContact || itemTouch;
+  hadContact = anyContact;
 
   // ПК: ходьба
   let grounded = false;
@@ -425,7 +442,7 @@ function applySpawn() {
   P.set(s.pos[0] - hl.x, s.pos[1] + 1.1 - hl.y, s.pos[2] - hl.z);
   V.set(0, 0, 0);
   if (!inXR) { mouse.yaw = (s.rot[1] || 0) * Math.PI / 180; mouse.pitch = 0; }
-  hands.forEach((H) => { H.last = null; H.hasPrev = false; H.contact = false; H.extra = null; });
+  hands.forEach((H) => { H.last = null; H.hasPrev = false; H.contact = false; H.touching = false; H.extra = null; H.probes = []; });
   pushHistory.forEach((v) => v.set(0, 0, 0));
   pushAverage.set(0, 0, 0);
   pushIndex = 0;
@@ -465,6 +482,54 @@ const bloodMatrix = new THREE.Matrix4();
 const bloodRotation = new THREE.Quaternion();
 const bloodScale = new THREE.Vector3();
 
+// ---- пятна крови на поверхностях (перенесено из Sandbox Monkeys) ----
+const DECAL_CAP = 420;
+const decalMesh = new THREE.InstancedMesh(
+  new THREE.CircleGeometry(1, 10),
+  new THREE.MeshBasicMaterial({ color: 0x5c1418, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, depthWrite: false, transparent: true, opacity: 0.92, side: THREE.DoubleSide }),
+  DECAL_CAP,
+);
+decalMesh.count = 0; decalMesh.frustumCulled = false;
+decalMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+dynRoot.add(decalMesh);
+let decalIndex = 0;
+const decalQ = new THREE.Quaternion(), decalV = new THREE.Vector3(), decalN = new THREE.Vector3(), decalS = new THREE.Vector3(), decalM = new THREE.Matrix4(), ZAXIS = new THREE.Vector3(0, 0, 1);
+function addDecal(pos, n, r) {
+  const i = decalIndex % DECAL_CAP; decalIndex++;
+  decalN.set(n[0], n[1], n[2]);
+  decalQ.setFromUnitVectors(ZAXIS, decalN);
+  const spin = new THREE.Quaternion().setFromAxisAngle(ZAXIS, Math.random() * 6.28);
+  decalQ.multiply(spin);
+  decalV.copy(pos).addScaledVector(decalN, 0.004 + (i % 7) * 0.0006);
+  decalS.set(r, r * (0.7 + Math.random() * 0.3), r);
+  decalM.compose(decalV, decalQ, decalS);
+  decalMesh.setMatrixAt(i, decalM);
+  decalMesh.count = Math.min(DECAL_CAP, decalIndex);
+  decalMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---- кровотечение из культей: пульсирует, давление падает ~24 с ----
+const bleeders = [];
+function addBleeder(get) { bleeders.push({ get, t: 0, acc: 0, seed: Math.random() * 6.28 }); if (bleeders.length > 12) bleeders.shift(); }
+const bleedPos = new THREE.Vector3(), bleedDir = new THREE.Vector3();
+function updateBleeders(dt) {
+  for (let i = bleeders.length - 1; i >= 0; i--) {
+    const b = bleeders[i];
+    b.t += dt;
+    if (b.t > 24 || !b.get(bleedPos, bleedDir)) { bleeders.splice(i, 1); continue; }
+    const pres = Math.exp(-b.t / 9);
+    const rate = (14 + 55 * pres) * (0.5 + 0.5 * Math.sin(b.t * 7 + b.seed)) * (0.4 + 0.6 * pres);
+    b.acc += rate * dt;
+    while (b.acc >= 1) {
+      b.acc -= 1;
+      if (bloodDrops.length >= bloodCapacity) bloodDrops.shift();
+      const speed = (1 + 4 * pres) * (0.5 + Math.random());
+      const vel = bleedDir.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(1.1)).normalize().multiplyScalar(speed);
+      bloodDrops.push({ pos: bleedPos.clone(), vel, life: 1.2 + Math.random() * 0.8, size: 0.9 + Math.random() * 0.9 });
+    }
+  }
+}
+
 function spawnBloodBurst(at, direction, count) {
   const dir = direction.lengthSq() > 1e-5 ? direction.clone().normalize() : new THREE.Vector3(0, 1, 0);
   for (let i = 0; i < count; i++) {
@@ -498,8 +563,8 @@ function updateBlood(dt) {
         drop.vel.y -= n[1] * vn * 1.25;
         drop.vel.z -= n[2] * vn * 1.25;
       }
-      drop.vel.multiplyScalar(0.34);
-      if (drop.vel.length() < 0.22) drop.life = Math.min(drop.life, 0.16);
+      if (Math.random() < 0.7) addDecal(drop.pos, n, 0.03 + Math.random() * 0.05 * drop.size);
+      drop.life = 0;
     }
     if (drop.life <= 0) bloodDrops.splice(i, 1);
   }
@@ -648,6 +713,9 @@ function createTearEffects(dummy, piece, kind, arm = 0) {
   const direction = piece.pos.clone().sub(from);
   if (direction.lengthSq() < 1e-5) direction.set(0, 1, 0);
   spawnBloodBurst(from, direction, kind === 'head' ? 24 : 16);
+  const outward = direction.clone().normalize();
+  addBleeder((pos, dir) => { if (dummy.dead) return false; pos.copy(anchor()); dir.copy(outward); return true; });
+  addBleeder((pos, dir) => { if (piece.dead || pieces.indexOf(piece) < 0) return false; pos.copy(piece.pos); dir.copy(outward).negate(); return true; });
   const items = [];
   const count = kind === 'head' ? 7 : 5;
   const colors = [0x642629, 0x9b514b, 0x4c3434];
@@ -678,6 +746,7 @@ function clearTearEffects() {
   for (const group of tearEffects) group.forEach((strand) => strand.dispose());
   tearEffects.length = 0;
   bloodDrops.length = 0;
+  bleeders.length = 0; decalIndex = 0; decalMesh.count = 0;
   bloodCloud.count = 0;
 }
 
@@ -1624,6 +1693,7 @@ function frame() {
   for (let i = pieces.length - 1; i >= 0; i--) if (pieces[i].dead) { dynRoot.remove(pieces[i].mesh); pieces.splice(i, 1); }
   updateTearEffects(dt);
   updateBlood(dt);
+  updateBleeders(dt);
 
   if (skyMesh) skyMesh.position.copy(headWorld);
   renderer.render(scene, camera);
