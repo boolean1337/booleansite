@@ -1,45 +1,45 @@
-// Камера для записи видео: первое лицо, третье лицо, селфи и свободная камера,
-// которую можно взять рукой (хват) и оставить висеть в воздухе.
-// Картинка рисуется вторым рендерером в отдельный canvas и пишется через MediaRecorder,
-// поэтому запись работает и в VR, и на десктопе.
+// Камера для записи видео. Физический предмет-планшет (создаётся из дев-меню), на нём
+// экран предпросмотра и кнопки (ФОВ, СМУЗ, СТАРТ/СТОП, режим). Режимы:
+//   Первое лицо - пишет из головы игрока (планшет остаётся в руке/в мире);
+//   Третье лицо / Селфи - сам планшет летает за игроком как объект и пишет со своей позиции;
+//   Свободная - пишет с того места, где планшет (в руке, брошенный или закреплённый).
+// Картинка рисуется вторым рендерером в отдельный canvas и пишется через MediaRecorder вместе со звуком игры.
+
+import { audioTapStream, attachMicToTap } from './common.js';
 
 export const CAM_MODES = ['Первое лицо', 'Третье лицо', 'Селфи', 'Свободная'];
 export const CAM_RES = [[640, 360], [1280, 720], [1920, 1080]];
 
 export function createCameraSystem(ctx) {
-  const { THREE, scene, camera, headWorld, hands, keys, playSound, haptic } = ctx;
+  const { THREE, scene, camera, headWorld, keys, playSound, haptic } = ctx;
   const C = {
-    mode: 0, facing: 'rear', fov: 70, smooth: 0.5, res: 1, rec: false, preview: true,
-    recTime: 0, err: '', tpDist: 2.2, tpHeight: 0.45, held: -1, files: 0,
+    mode: 0, fov: 70, smooth: 0.5, res: 1, rec: false, preview: true, mic: false,
+    recTime: 0, err: '', tpDist: 2.2, tpHeight: 0.45, files: 0,
   };
   const UP = new THREE.Vector3(0, 1, 0);
   const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3();
-  const q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion();
   const m1 = new THREE.Matrix4();
-  const ROT_PI = new THREE.Quaternion().setFromAxisAngle(UP, Math.PI);
+  let item = null;                    // предмет-планшет (из gameplay): { pos, mesh, held, ... }
+  const sys = { requestSpawn: null, onChange: null };
 
-  /* ---------- модель камеры (свободный режим) ---------- */
-  const body = new THREE.Group();
-  const dark = new THREE.MeshBasicMaterial({ color: 0x23272b });
-  const mid = new THREE.MeshBasicMaterial({ color: 0x3d444b });
-  const box = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.1, 0.07), dark); body.add(box);
-  const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.036, 0.05, 14), mid);
-  lens.rotation.x = Math.PI / 2; lens.position.z = -0.055; body.add(lens);
-  const glass = new THREE.Mesh(new THREE.CircleGeometry(0.024, 14), new THREE.MeshBasicMaterial({ color: 0x1b3a52 }));
-  glass.position.z = -0.081; glass.rotation.y = Math.PI; body.add(glass);
-  const led = new THREE.Mesh(new THREE.SphereGeometry(0.008, 8, 6), new THREE.MeshBasicMaterial({ color: 0x6b2a2a }));
-  led.position.set(0.058, 0.042, -0.02); body.add(led);
-  body.position.set(0, -1000, 0);
-  scene.add(body);
+  /* экран предпросмотра: ребёнок меша планшета */
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.30, 0.169), new THREE.MeshBasicMaterial({ color: 0x101214 }));
+  screen.position.set(0, 0.0555, 0.0125);
 
-  /* экран предпросмотра */
-  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.09), new THREE.MeshBasicMaterial({ color: 0x101214, side: THREE.DoubleSide }));
-  screen.visible = false;
-  scene.add(screen);
+  function setItem(it) {
+    if (item === it) return;
+    if (item) { item.follow = false; screen.removeFromParent(); }
+    item = it;
+    if (item) { item.mesh.add(screen); lastMode = -1; }
+    else if (C.rec && C.mode !== 0) { /* запись продолжается с головы */ }
+    sys.onChange && sys.onChange();
+  }
+  const effMode = () => (item ? C.mode : 0);
+  const itemQuat = (out) => out.copy(item.mesh.quaternion);
 
   /* ---------- вторичный рендерер ---------- */
   let rr = null, rcam = null, rtex = null, rec = null, chunks = [], pending = [], pip = null;
-  let hudEl = null;
+  let hudEl = null, micOff = null;
   function ensureRenderer() {
     if (rr) return true;
     try {
@@ -65,24 +65,32 @@ export function createCameraSystem(ctx) {
     rr.setSize(w, h, false); rcam.aspect = w / h; rcam.updateProjectionMatrix();
   }
 
-  /* ---------- запись ---------- */
+  /* ---------- запись (видео + звук игры + опционально микрофон) ---------- */
   function pickMime() {
-    for (const m of ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4']) {
+    for (const m of ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']) {
       try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) { /* нет */ }
     }
     return '';
+  }
+  function setLed(on) {
+    const led = item && item.mesh.getObjectByName('rec-led');
+    if (led) led.material.color.set(on ? 0xd04848 : 0x5a2a2a);
   }
   function startRec() {
     if (C.rec) return;
     if (!ensureRenderer()) return;
     try {
-      const stream = rr.domElement.captureStream(30);
+      const vs = rr.domElement.captureStream(30);
+      const tracks = [...vs.getVideoTracks()];
+      const as = audioTapStream();
+      if (as) tracks.push(...as.getAudioTracks());
+      const stream = new MediaStream(tracks);
       const mime = pickMime();
-      rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: C.res === 2 ? 10e6 : 6e6 } : undefined);
+      rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: C.res === 2 ? 10e6 : 6e6, audioBitsPerSecond: 128000 } : undefined);
       chunks = [];
       rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-      const ext = (rec.mimeType || mime || 'video/webm').includes('mp4') ? 'mp4' : 'webm';
       const type = rec.mimeType || mime || 'video/webm';
+      const ext = type.includes('mp4') ? 'mp4' : 'webm';
       rec.onstop = () => {
         const blob = new Blob(chunks, { type });
         chunks = [];
@@ -92,18 +100,24 @@ export function createCameraSystem(ctx) {
       };
       rec.start(500);
       C.rec = true; C.recTime = 0; C.err = '';
-      led.material.color.set(0xb04040);
+      setLed(true);
+      if (C.mic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        navigator.mediaDevices.getUserMedia({ audio: true }).then((ms) => attachMicToTap(ms)).then((off) => { if (C.rec) micOff = off; else off(); }).catch(() => { C.err = 'микрофон недоступен'; });
+      }
       haptic && haptic(0, 0.4, 60); haptic && haptic(1, 0.4, 60);
       playSound && playSound('click', 0.3);
     } catch (e) { C.err = String(e && e.message || e); C.rec = false; }
+    sys.onChange && sys.onChange();
   }
   function stopRec() {
     if (!C.rec) return;
     C.rec = false;
-    led.material.color.set(0x6b2a2a);
+    setLed(false);
+    if (micOff) { micOff(); micOff = null; }
     try { rec.stop(); } catch (e) { C.err = String(e && e.message || e); }
     haptic && haptic(0, 0.3, 40); haptic && haptic(1, 0.3, 40);
     playSound && playSound('click', 0.3);
+    sys.onChange && sys.onChange();
   }
   // скачивание откладывается, пока идёт VR-сессия
   function flush(force) {
@@ -119,127 +133,79 @@ export function createCameraSystem(ctx) {
   }
   const toggleRec = () => (C.rec ? stopRec() : startRec());
 
-  /* ---------- свободная камера: хват рукой ---------- */
-  const free = { pos: new THREE.Vector3(0, -1000, 0), quat: new THREE.Quaternion(), placed: false, off: new THREE.Vector3(), offQ: new THREE.Quaternion(), trigPrev: false };
-  function placeFront() {
-    v1.set(0, 0, -1).applyQuaternion(camera.quaternion); v1.y = 0;
-    if (v1.lengthSq() < 1e-4) v1.set(0, 0, -1);
-    v1.normalize();
-    free.pos.copy(headWorld).addScaledVector(v1, 1.6); free.pos.y = headWorld.y - 0.1;
-    if (C.facing === 'front') {
-      m1.lookAt(free.pos, headWorld, UP); free.quat.setFromRotationMatrix(m1).multiply(ROT_PI);
+  /* ---------- позы ---------- */
+  const flat = (out) => {   // устойчиво при взгляде вниз/вверх
+    out.set(0, 0, -1).applyQuaternion(camera.quaternion);
+    v3.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    const sg = out.y < 0 ? 1 : -1;
+    out.x += sg * v3.x; out.z += sg * v3.z; out.y = 0;
+    if (out.lengthSq() < 1e-6) out.set(0, 0, -1);
+    return out.normalize();
+  };
+  const tp = new THREE.Vector3(), tq = new THREE.Quaternion();
+  // куда должен лететь планшет в режимах 3-го лица и селфи
+  function followTarget(outP, outQ) {
+    flat(v1);
+    if (C.mode === 1) {
+      outP.copy(headWorld).addScaledVector(v1, -C.tpDist); outP.y += C.tpHeight;
+      m1.lookAt(outP, v2.copy(headWorld).addScaledVector(v1, 1.5), UP);
     } else {
-      m1.lookAt(free.pos, v2.copy(free.pos).add(v1), UP); free.quat.setFromRotationMatrix(m1);
+      outP.copy(headWorld).addScaledVector(v1, 0.85); outP.y += 0.05;
+      m1.lookAt(outP, headWorld, UP);
     }
-    free.placed = true; C.mode = 3;
-  }
-  function setFacing(f) {
-    if (f === C.facing) return;
-    C.facing = f;
-    if (free.placed) free.quat.multiply(ROT_PI); // экран остаётся с той стороны, куда смотрит оператор
-  }
-  // вызывается до обычной обработки хватов
-  function preUpdate(dt) {
-    if (C.mode !== 3 || !free.placed) { C.held = -1; return; }
-    for (let h = 0; h < 2; h++) {
-      const H = hands[h];
-      if (!H.tracked) { if (C.held === h) C.held = -1; continue; }
-      if (C.held === h) {
-        H.grabCd = 0.3;
-        if (H.squeeze < 0.2) { C.held = -1; continue; }
-        free.pos.copy(free.off).applyQuaternion(H.quat).add(H.world);
-        free.quat.copy(H.quat).multiply(free.offQ);
-        const trig = H.trigger > 0.8;
-        if (trig && !free.trigPrev) toggleRec();
-        free.trigPrev = trig;
-      } else if (C.held < 0 && !H.grab && !H.item && !H.itemGrabbing && H.squeeze > 0.6 && (H.sqPrevCam || 0) <= 0.6 && H.grabCd <= 0) {
-        if (H.world.distanceTo(free.pos) < 0.22) {
-          C.held = h; H.grabCd = 0.3; free.trigPrev = H.trigger > 0.8;
-          q1.copy(H.quat).invert();
-          free.off.copy(free.pos).sub(H.world).applyQuaternion(q1);
-          free.offQ.copy(q1).multiply(free.quat);
-          haptic && haptic(h, 0.3, 40);
-        }
-      }
-      H.sqPrevCam = H.squeeze;
-    }
+    outQ.setFromRotationMatrix(m1);
   }
 
-  /* ---------- расчёт позы камеры записи ---------- */
+  // записывающая камера
   const pos = new THREE.Vector3(), quat = new THREE.Quaternion();
   let inited = false, lastMode = -1;
-  const tp = new THREE.Vector3(), tq = new THREE.Quaternion();
-  function targetPose(outP, outQ) {
-    const mode = C.mode;
-    v1.set(0, 0, -1).applyQuaternion(camera.quaternion); v1.y = 0;
-    if (v1.lengthSq() < 1e-4) v1.set(0, 0, -1);
-    v1.normalize();
-    if (mode === 0) {
-      outQ.copy(camera.quaternion);
-      outP.copy(headWorld).addScaledVector(v2.set(0, 0, -1).applyQuaternion(camera.quaternion), 0.1);
-    } else if (mode === 1) {
-      outP.copy(headWorld).addScaledVector(v1, -C.tpDist); outP.y += C.tpHeight;
-      m1.lookAt(outP, v3.copy(headWorld).addScaledVector(v1, 1.5), UP); outQ.setFromRotationMatrix(m1);
-    } else if (mode === 2) {
-      outP.copy(headWorld).addScaledVector(v1, 0.85); outP.y += 0.05;
-      m1.lookAt(outP, headWorld, UP); outQ.setFromRotationMatrix(m1);
-    } else {
-      outP.copy(free.pos);
-      outQ.copy(free.quat);
-      // задняя камера смотрит по -Z корпуса, фронтальная по +Z (в сторону экрана)
-      if (C.facing === 'front') outQ.multiply(ROT_PI);
-    }
-  }
+  const smoothA = (dt) => 1 - Math.exp(-(40 + (1.2 - 40) * C.smooth) * dt);
 
-  let acc = 0, previewAcc = 0;
+  let acc = 0, needRender = false;
+  const fmt = (t) => { const s = Math.floor(t); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+
   function update(dt) {
-    // клавиши (десктоп)
-    if (keys.KeyC && !keys._c) { C.mode = (C.mode + 1) % 4; if (C.mode === 3 && !free.placed) placeFront(); }
+    if (keys.KeyC && !keys._c) cycleMode(1);
     if (keys.KeyR && !keys._r) toggleRec();
-    if (keys.KeyV && !keys._v) placeFront();
+    if (keys.KeyV && !keys._v && sys.requestSpawn) sys.requestSpawn();
     keys._c = !!keys.KeyC; keys._r = !!keys.KeyR; keys._v = !!keys.KeyV;
-
-    // корпус камеры
-    body.visible = C.mode === 3 && free.placed;
-    if (body.visible) { body.position.copy(free.pos); body.quaternion.copy(free.quat); }
     if (C.rec) C.recTime += dt;
 
+    const mode = effMode();
+    // планшет следует за игроком (3-е лицо / селфи), пока его не держат
+    if (item) {
+      item.follow = (mode === 1 || mode === 2) && item.held < 0;
+      if (item.follow) {
+        followTarget(tp, tq);
+        if (C.mode !== lastMode || !item.followInit) { item.followInit = true; if (item.pos.distanceTo(tp) > 6) { item.pos.copy(tp); item.mesh.quaternion.copy(tq); } }
+        const a = smoothA(dt);
+        item.pos.lerp(tp, a); item.mesh.quaternion.slerp(tq, a);
+        item.vel.set(0, 0, 0); item.spin.set(0, 0, 0); item.sleep = 0;
+      } else item.followInit = false;
+    }
+
     if (!C.rec && !C.preview) { screen.visible = false; if (pip) pip.style.display = 'none'; if (hudEl) hudEl.style.display = 'none'; return; }
+    // превью рисуем только когда планшет рядом (или идёт запись / десктоп)
+    const near = !!item && (ctx.isXR() ? item.pos.distanceTo(headWorld) < 4 : true);
+    if (!C.rec && !near) { screen.visible = false; if (pip) pip.style.display = 'none'; if (hudEl) hudEl.style.display = 'none'; return; }
     if (!ensureRenderer()) return;
 
-    targetPose(tp, tq);
+    // поза записи
+    if (mode === 0) { tp.copy(headWorld).addScaledVector(v2.set(0, 0, -1).applyQuaternion(camera.quaternion), 0.1); tq.copy(camera.quaternion); }
+    else { tp.copy(item.pos).addScaledVector(v2.set(0, 0, -0.06).applyQuaternion(item.mesh.quaternion), 1); tq.copy(item.mesh.quaternion); }
     if (!inited || C.mode !== lastMode) { pos.copy(tp); quat.copy(tq); inited = true; lastMode = C.mode; }
-    const k = 40 + (1.2 - 40) * C.smooth;
-    const a = 1 - Math.exp(-k * dt);
-    if (C.mode !== 0) pos.lerp(tp, a); else pos.copy(tp);
-    quat.slerp(tq, a);
+    const a = smoothA(dt);
+    if (mode === 0) pos.copy(tp); else if (mode === 3) pos.lerp(tp, a); else pos.copy(tp);
+    if (mode === 1 || mode === 2) quat.copy(tq); else quat.slerp(tq, a);
 
-    // экран предпросмотра: на корпусе (свободный режим) или над левой рукой
-    screen.visible = C.preview;
-    if (C.preview) {
-      if (C.mode === 3 && free.placed) {
-        screen.position.copy(v1.set(0, 0.0, 0.037)).applyQuaternion(free.quat).add(free.pos);
-        screen.quaternion.copy(free.quat);
-        screen.scale.setScalar(0.75);
-        if (C.facing === 'front') screen.quaternion.copy(free.quat);
-      } else {
-        const H = hands[0];
-        screen.position.set(0.0, 0.1, -0.12).applyQuaternion(H.quat).add(H.world);
-        v2.copy(headWorld).sub(screen.position); m1.lookAt(screen.position, headWorld, UP); screen.quaternion.setFromRotationMatrix(m1);
-        screen.scale.setScalar(1.3);
-        screen.visible = C.preview && H.tracked;
-      }
-    }
-    if (pip) pip.style.display = (C.preview && !ctx.isXR()) ? '' : 'none';
+    screen.visible = C.preview && !!item;
+    if (pip) pip.style.display = (C.preview && !ctx.isXR() && item) ? '' : 'none';
     if (hudEl) { hudEl.style.display = C.rec && !ctx.isXR() ? '' : 'none'; hudEl.textContent = 'REC ' + fmt(C.recTime); }
 
-    // кадры: 30 в секунду при записи, 15 для превью
     acc += dt;
-    const need = C.rec ? 1 / 30 : 1 / 15;
+    const need = C.rec ? 1 / 30 : 1 / 12;
     if (acc >= need) { acc = 0; needRender = true; }
   }
-  let needRender = false;
-  const fmt = (t) => { const s = Math.floor(t); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
 
   // вызывается после основной отрисовки кадра
   function render(hide) {
@@ -247,24 +213,27 @@ export function createCameraSystem(ctx) {
     needRender = false;
     rcam.fov = C.fov; rcam.updateProjectionMatrix();
     rcam.position.copy(pos); rcam.quaternion.copy(quat);
-    const wasBody = body.visible, wasScreen = screen.visible;
-    body.visible = false; screen.visible = false;
+    const wasScreen = screen.visible, wasItem = item ? item.mesh.visible : true;
+    screen.visible = false; if (item) item.mesh.visible = false;
     const hidden = [];
     for (const o of hide || []) { hidden.push([o, o.visible]); o.visible = false; }
-    const headWas = ctx.avatar.head.visible;
-    ctx.avatar.setHeadVisible(C.mode !== 0);
+    const av = ctx.avatar, headWas = av.headVis;
+    av.setHeadVisible(effMode() !== 0);
     try { rr.render(scene, rcam); } catch (e) { C.err = String(e && e.message || e); }
-    ctx.avatar.setHeadVisible(headWas);
+    av.setHeadVisible(headWas);
     for (const [o, v] of hidden) o.visible = v;
-    body.visible = wasBody; screen.visible = wasScreen;
+    screen.visible = wasScreen; if (item) item.mesh.visible = wasItem;
     if (C.preview && rtex) rtex.needsUpdate = true;
   }
 
-  function dispose() { stopRec(); }
+  function cycleMode(d) { C.mode = (C.mode + d + 4) % 4; if (item) { item.followInit = false; } sys.onChange && sys.onChange(); }
+  function setFov(v) { C.fov = Math.max(30, Math.min(110, Math.round(v))); sys.onChange && sys.onChange(); }
+  function setSmooth(v) { C.smooth = Math.max(0, Math.min(1, Math.round(v * 10) / 10)); sys.onChange && sys.onChange(); }
+
+  function dispose() { stopRec(); screen.removeFromParent(); }
   return {
-    C, preUpdate, update, render, toggleRec, startRec, stopRec, placeFront, setFacing, applyRes, flush,
-    fmt, body, screen, isHeld: () => C.held >= 0,
-    cycleMode: (d) => { C.mode = (C.mode + d + 4) % 4; if (C.mode === 3 && !free.placed) placeFront(); },
-    dispose,
+    C, sys, update, render, toggleRec, startRec, stopRec, applyRes, flush, fmt, screen, setItem, cycleMode, setFov, setSmooth,
+    hasItem: () => !!item, dispose,
+    set requestSpawn(f) { sys.requestSpawn = f; }, set onChange(f) { sys.onChange = f; },
   };
 }

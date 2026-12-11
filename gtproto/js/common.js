@@ -164,6 +164,30 @@ export const Store = {
 
 let actx = null;
 const getCtx = () => (actx = actx || new (window.AudioContext || window.webkitAudioContext)());
+// общий выход: всё идёт через master, чтобы звук можно было писать вместе с видео
+let master = null, tapDest = null;
+const getOut = () => {
+  const c = getCtx();
+  if (!master) { master = c.createGain(); master.gain.value = 1; master.connect(c.destination); if (tapDest) master.connect(tapDest); }
+  return master;
+};
+// поток со звуком игры (для MediaRecorder); null, если нет Web Audio
+export function audioTapStream() {
+  try {
+    const c = getCtx();
+    if (c.state === 'suspended') c.resume();
+    if (!tapDest) { tapDest = c.createMediaStreamDestination(); getOut().connect(tapDest); }
+    return tapDest.stream;
+  } catch (e) { return null; }
+}
+// микрофон в запись (не в динамики). Возвращает функцию отключения.
+export async function attachMicToTap(stream) {
+  const c = getCtx();
+  audioTapStream();
+  const src = c.createMediaStreamSource(stream);
+  src.connect(tapDest);
+  return () => { try { src.disconnect(); stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* уже */ } };
+}
 
 // map.sounds = { имя: dataURL } - свои звуки карты. Имя встроенного звука (boom, coin, hit...)
 // заменяет его по всей игре. map.ambient = { name, volume } - фоновый луп.
@@ -195,7 +219,7 @@ export function startAmbient(a) {
   if (ctx.state === 'suspended') ctx.resume();
   const src = ctx.createBufferSource(); src.buffer = customBuf.get(a.name); src.loop = true;
   const g = ctx.createGain(); g.gain.value = Math.max(0, Math.min(1, a.volume ?? 0.4));
-  src.connect(g); g.connect(ctx.destination); src.start();
+  src.connect(g); g.connect(getOut()); src.start();
   ambientNode = { src };
 }
 export function hasCustomSound(name) { return customBuf.has(name); }
@@ -208,12 +232,12 @@ export function playSound(name, volume = 0.25) {
     if (customBuf.has(name)) {
       const src = actx.createBufferSource(); src.buffer = customBuf.get(name);
       const g = actx.createGain(); g.gain.value = Math.min(1, volume * 3);
-      src.connect(g); g.connect(actx.destination); src.start();
+      src.connect(g); g.connect(agetOut()); src.start();
       return;
     }
     const t = actx.currentTime;
     const g = actx.createGain();
-    g.connect(actx.destination);
+    g.connect(agetOut());
     const tone = (type, f0, f1, dur, vol = 1, delay = 0) => {
       const o = actx.createOscillator();
       const gg = actx.createGain();
@@ -223,7 +247,7 @@ export function playSound(name, volume = 0.25) {
       gg.gain.setValueAtTime(0.0001, t + delay);
       gg.gain.exponentialRampToValueAtTime(volume * vol, t + delay + 0.008);
       gg.gain.exponentialRampToValueAtTime(0.0001, t + delay + dur);
-      o.connect(gg); gg.connect(actx.destination);
+      o.connect(gg); gg.connect(agetOut());
       o.start(t + delay); o.stop(t + delay + dur + 0.02);
     };
     switch (name) {

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { Store, playSound, setMapSounds, buildBlock, buildButton, buildGuiPanel, getTexture } from './common.js';
 import { World } from './world.js';
 import { Avatar, buildArmPiece, buildHeadPiece } from './avatar.js';
+import { loadMonkeyProto } from './monkey.js';
 import { Mine } from './mine.js';
 import { Rag, RAG_DEFAULTS, HM } from './ragdoll.js';
 import { createGameplay } from './gameplay.js';
@@ -21,6 +22,7 @@ const CFG = {
   PUSH_LIMIT: 0.4,
   PUSH_MAX_SPEED: 13,
   HAND_REACH: 1.25,
+  UNSTICK: 1.0,         // как далеко рука может уйти от якоря, пока не отпустит (Unity: unStickDistance)
   VR: { drop: 0.55, bodyR: 0.12, eye: 1.6 },       // тело под головой
   DESK: { drop: 1.05, bodyR: 0.2, eye: 1.7 },
   MAX_DUMMIES: 8,
@@ -90,6 +92,7 @@ const hands = [0, 1].map(() => ({
 const avatar = new Avatar(THREE, { fur: '#8b9099', skin: '#d9a2a8' });
 avatar.setHeadVisible(false);
 scene.add(avatar.root);
+loadMonkeyProto().then((p) => { if (p) Avatar.installSkin(p); });
 
 /* ================================================================== */
 /* Ввод                                                                */
@@ -236,64 +239,140 @@ function sweepHand(H, target, out, radius) {
 }
 
 const contactList = [];
-// Один "щуп" (ладонь или сфера формы предмета): упор в поверхность двигает игрока.
-function probeStep(H, pr, radius, extraReach, h, dt, headL, S) {
-  const target = [P.x + pr.local.x, P.y + pr.local.y, P.z + pr.local.z];
-  if (!pr.last) pr.last = target.slice();
-  const out = [0, 0, 0];
-  const hit = sweepHand(pr, target, out, radius * S);
-  const was = !!pr.touching;
-  const sweepNormal = hit ? world.lastNormal.slice() : null;
-  const sweepSurface = hit && world.lastCollider ? world.lastCollider.surface : 'normal';
-  const endpoint = target.slice();
-  const endpointTouch = world.resolveSphere(endpoint, (radius + 0.01) * S);
-  const endpointNormal = endpointTouch ? world.lastNormal.slice() : null;
-  const endpointSurface = endpointTouch && world.lastCollider ? world.lastCollider.surface : 'normal';
-  if (endpointTouch) {
-    pr.normal.set(endpointNormal[0], endpointNormal[1], endpointNormal[2]);
-    pr.surface = endpointSurface;
-  } else if (!was && hit) {
-    pr.normal.set(sweepNormal[0], sweepNormal[1], sweepNormal[2]);
-    pr.surface = sweepSurface;
-  }
-  let contacted = false;
-  if (hit || endpointTouch || was) {
-    const anchor = was ? pr.last : endpointTouch ? endpoint : out;
-    let dx = was ? pr.last[0] - target[0] : anchor[0] - target[0];
-    let dy = was ? pr.last[1] - target[1] : anchor[1] - target[1];
-    let dz = was ? pr.last[2] - target[2] : anchor[2] - target[2];
-    const moved = dx * dx + dy * dy + dz * dz > 1e-9;
-    // щуп почти неподвижен относительно тела: не тянет (нет залипания и дрожи), только держит от проваливания
-    // "опора без тяги" только для пола; стена и потолок держат полноценно (рука прилипает к якорю)
-    const still = pr.normal.y > 0.5 && pr.hasPrev && pr.local.distanceTo(pr.prevLocal) / Math.max(dt, 1e-4) < 0.3 * S;
-    if (was && still) {
-      const dn = Math.max(0, dx * pr.normal.x + dy * pr.normal.y + dz * pr.normal.z);
-      dx = pr.normal.x * dn; dy = pr.normal.y * dn; dz = pr.normal.z * dn;
-      if (endpointTouch && pr.normal.y > 0.5) { H.supporting = true; H.normal.copy(pr.normal); }
-    } else if (pr.surface === 'slippery') {
-      const dn = dx * pr.normal.x + dy * pr.normal.y + dz * pr.normal.z;
-      dx = pr.normal.x * dn; dy = pr.normal.y * dn; dz = pr.normal.z * dn;
-    } else if (pr.surface === 'bouncy') {
-      dx *= 2.1; dy *= 2.1; dz *= 2.1;
+
+// ---- Порт Player.cs из Unity-проекта: рука цепляется за якорь на поверхности, игрок двигается на (якорь - рука) ----
+const SLIP = { slippery: 0.9 };
+const _cr = { end: [0, 0, 0], n: [0, 1, 0], surface: 'normal', slip: 0 };
+const _hit1 = { end: [0, 0, 0], n: [0, 1, 0], surface: 'normal' };
+const _hit2 = { end: [0, 0, 0], n: [0, 1, 0], surface: 'normal' };
+const PREC = 0.995;
+// сфера from -> from+move: ближайшее касание (центр сферы в точке касания)
+function castSphere(from, r, move, res) {
+  const len = Math.hypot(move[0], move[1], move[2]);
+  const steps = Math.min(14, Math.max(1, Math.ceil(len / 0.03)));
+  for (let k = 1; k <= steps; k++) {
+    const q = [from[0] + move[0] * k / steps, from[1] + move[1] * k / steps, from[2] + move[2] * k / steps];
+    if (world.resolveSphere(q, r)) {
+      res.end[0] = q[0]; res.end[1] = q[1]; res.end[2] = q[2];
+      const n = world.lastNormal; res.n[0] = n[0]; res.n[1] = n[1]; res.n[2] = n[2];
+      res.surface = (world.lastCollider && world.lastCollider.surface) || 'normal';
+      return true;
     }
-    P.x += dx; P.y += dy; P.z += dz;
-    const shoulder = _v.set(h === 0 ? -0.175 : 0.175, -0.21, 0)
-      .applyAxisAngle(ragdollAxis, _eul.setFromQuaternion(camera.quaternion, 'YXZ').y)
-      .add(P)
-      .add(headL);
-    const reach = Math.hypot(shoulder.x - anchor[0], shoulder.y - anchor[1], shoulder.z - anchor[2]);
-    const touching = endpointTouch && reach <= CFG.HAND_REACH + extraReach && (pr.surface !== 'slippery' || moved);
-    pr.touching = touching;
-    pr.contact = touching && !(was && still);
-    if (pr.contact) { contacted = true; contactList.push(pr); }
-    if (!was && (hit || endpointTouch) && S_time - (H.hapT || -9) > 0.15) { haptic(h, 0.35, 30); H.hapT = S_time; }
-  } else {
-    pr.contact = false; pr.touching = false;
   }
-  pr.last = out.slice();
-  pr.prevLocal.copy(pr.local);
-  pr.hasPrev = true;
-  return contacted;
+  return false;
+}
+// IterativeCollisionSphereCast: касание, затем небольшое скольжение вдоль поверхности
+function iterCast(start, r, move, single, out) {
+  if (castSphere(start, r * PREC, move, _hit1)) {
+    const first = _hit1.end.slice(), n = _hit1.n.slice(), surf = _hit1.surface;
+    const slip = SLIP[surf] || 0;
+    const slide = SLIP[surf] !== undefined ? slip : single ? 0.001 : 0.03;
+    const tx = start[0] + move[0] - first[0], ty = start[1] + move[1] - first[1], tz = start[2] + move[2] - first[2];
+    const d = tx * n[0] + ty * n[1] + tz * n[2];
+    const sm = [(tx - n[0] * d) * slide, (ty - n[1] * d) * slide, (tz - n[2] * d) * slide];
+    let end = first;
+    if (castSphere(first, r, sm, _hit2)) end = _hit2.end.slice();
+    else {
+      const slid = [first[0] + sm[0], first[1] + sm[1], first[2] + sm[2]];
+      if (castSphere(slid, r, [start[0] + move[0] - slid[0], start[1] + move[1] - slid[1], start[2] + move[2] - slid[2]], _hit2)) end = _hit2.end.slice();
+    }
+    out.end[0] = end[0]; out.end[1] = end[1]; out.end[2] = end[2];
+    out.n[0] = n[0]; out.n[1] = n[1]; out.n[2] = n[2]; out.surface = surf; out.slip = slip;
+    return true;
+  }
+  // уже касаемся (запас ~0.34 r): якорь остаётся на месте
+  const len = Math.hypot(move[0], move[1], move[2]) || 1e-6;
+  const c = [start[0] + move[0] / len * (0.34 * r + len), start[1] + move[1] / len * (0.34 * r + len), start[2] + move[2] / len * (0.34 * r + len)];
+  if (world.resolveSphere(c, r * 0.66)) {
+    const n = world.lastNormal;
+    out.end[0] = start[0]; out.end[1] = start[1]; out.end[2] = start[2];
+    out.n[0] = n[0]; out.n[1] = n[1]; out.n[2] = n[2];
+    out.surface = (world.lastCollider && world.lastCollider.surface) || 'normal'; out.slip = SLIP[out.surface] || 0;
+    return true;
+  }
+  return false;
+}
+// Touch(): при полном хвате скорость обнуляется, при скольжении гасится вдоль нормали
+function touchMove(m, slip, n) {
+  if (slip <= 0) { V.set(0, 0, 0); return m; }
+  const vn = V.x * n[0] + V.y * n[1] + V.z * n[2];
+  V.set((V.x - n[0] * vn) * slip, (V.y - n[1] * vn) * slip, (V.z - n[2] * vn) * slip);
+  const into = m[0] * n[0] + m[1] * n[1] + m[2] * n[2];
+  const keep = into <= 0 ? into * (1 - slip) : into;
+  return [n[0] * keep + (m[0] - n[0] * into) * (1 - slip), n[1] * keep + (m[1] - n[1] * into) * (1 - slip), n[2] * keep + (m[2] - n[2] * into) * (1 - slip)];
+}
+
+function handsPhysics(dt, headL, S) {
+  const grav = -2 * CFG.GRAVITY * dt * dt * Math.min(S, 1);
+  const groups = [[], []];
+  for (let h = 0; h < 2; h++) {
+    const H = hands[h];
+    H.supporting = false;
+    if (!H.tracked) { H.contact = false; H.touching = false; H.last = null; H.hasPrev = false; if (H.probes) H.probes.length = 0; continue; }
+    H.rad = CFG.HAND_R;
+    groups[h].push(H);
+    const ex = H.extra || [];
+    H.probes = H.probes || [];
+    while (H.probes.length > ex.length) H.probes.pop();
+    for (let i = 0; i < ex.length; i++) {
+      let pr = H.probes[i];
+      if (!pr) pr = H.probes[i] = { local: new THREE.Vector3(), last: null, contact: false, touching: false, normal: new THREE.Vector3(0, 1, 0), surface: 'normal' };
+      pr.local.set(H.local.x + ex[i][0], H.local.y + ex[i][1], H.local.z + ex[i][2]);
+      pr.rad = ex[i][3];
+      groups[h].push(pr);
+    }
+  }
+  const mv = [[0, 0, 0], [0, 0, 0]], cnt = [0, 0], hitA = [false, false], was = [false, false];
+  for (let h = 0; h < 2; h++) {
+    for (const pr of groups[h]) {
+      const now = [P.x + pr.local.x, P.y + pr.local.y, P.z + pr.local.z];
+      if (!pr.last) pr.last = now.slice();
+      pr.now = now;
+      if (pr.touching) was[h] = true;
+      const r = pr.rad * S;
+      pr.hitA = false;
+      if (iterCast(pr.last, r, [now[0] - pr.last[0], now[1] - pr.last[1] + grav, now[2] - pr.last[2]], true, _cr)) {
+        const m = pr.touching ? [pr.last[0] - now[0], pr.last[1] - now[1], pr.last[2] - now[2]] : [_cr.end[0] - now[0], _cr.end[1] - now[1], _cr.end[2] - now[2]];
+        if (!pr.touching && S_time - (hands[h].hapT || -9) > 0.15) { haptic(h, 0.35, 30); hands[h].hapT = S_time; }
+        pr.normal.set(_cr.n[0], _cr.n[1], _cr.n[2]); pr.surface = _cr.surface;
+        const t = touchMove(m, _cr.slip, _cr.n);
+        mv[h][0] += t[0]; mv[h][1] += t[1]; mv[h][2] += t[2]; cnt[h]++;
+        pr.hitA = hitA[h] = true;
+      }
+    }
+  }
+  const both = (hitA[0] || was[0]) && (hitA[1] || was[1]);
+  const rb = [0, 0, 0];
+  for (let h = 0; h < 2; h++) if (cnt[h]) for (let k = 0; k < 3; k++) rb[k] += mv[h][k] / cnt[h];
+  if (both) { rb[0] *= 0.5; rb[1] *= 0.5; rb[2] *= 0.5; }
+  P.x += rb[0]; P.y += rb[1]; P.z += rb[2];
+  let any = false;
+  const head = [P.x + headL.x, P.y + headL.y, P.z + headL.z];
+  for (let h = 0; h < 2; h++) {
+    for (const pr of groups[h]) {
+      const now = [pr.now[0] + rb[0], pr.now[1] + rb[1], pr.now[2] + rb[2]];
+      const r = pr.rad * S;
+      let touching;
+      if (iterCast(pr.last, r, [now[0] - pr.last[0], now[1] - pr.last[1], now[2] - pr.last[2]], !both, _cr)) {
+        pr.last = _cr.end.slice();
+        pr.normal.set(_cr.n[0], _cr.n[1], _cr.n[2]); pr.surface = _cr.surface;
+        touching = true;
+      } else { pr.last = now; touching = pr.hitA; }
+      // слишком далеко от якоря: отпускаем, если между головой и рукой ничего нет
+      if (touching) {
+        const dx = now[0] - pr.last[0], dy = now[1] - pr.last[1], dz = now[2] - pr.last[2];
+        if (Math.hypot(dx, dy, dz) > CFG.UNSTICK * S) {
+          const hx = now[0] - head[0], hy = now[1] - head[1], hz = now[2] - head[2], hl = Math.hypot(hx, hy, hz) || 1;
+          if (!world.raycast(head[0], head[1], head[2], hx / hl, hy / hl, hz / hl, hl)) { pr.last = now; touching = false; }
+        }
+      }
+      pr.touching = touching; pr.contact = touching;
+      if (touching) { contactList.push(pr); any = true; }
+    }
+    const H = hands[h];
+    if (H.tracked) { H.touching = groups[h].some((p) => p.touching); H.contact = H.touching; }
+  }
+  return any;
 }
 
 let S_time = 0;
@@ -310,31 +389,7 @@ function physics(dt) {
   const beforeHands = P.clone();
 
   contactList.length = 0;
-  if (inXR) {
-    for (let h = 0; h < 2; h++) {
-      const H = hands[h];
-      H.supporting = false;
-      if (!H.tracked) { H.contact = false; H.touching = false; H.last = null; H.hasPrev = false; if (H.probes) H.probes.length = 0; continue; }
-      if (probeStep(H, H, CFG.HAND_R, 0, h, dt, headL, S)) anyContact = true;
-      // предмет в руке - продолжение руки: каждая сфера его формы ведёт себя как ладонь
-      const ex = H.extra || [];
-      H.probes = H.probes || [];
-      while (H.probes.length > ex.length) H.probes.pop();
-      for (let i = 0; i < ex.length; i++) {
-        let pr = H.probes[i];
-        if (!pr) pr = H.probes[i] = { local: new THREE.Vector3(), prevLocal: new THREE.Vector3(), last: null, hasPrev: false, contact: false, touching: false, normal: new THREE.Vector3(0, 1, 0), surface: 'normal' };
-        pr.local.set(H.local.x + ex[i][0], H.local.y + ex[i][1], H.local.z + ex[i][2]);
-        if (probeStep(H, pr, ex[i][3], 0.9, h, dt, headL, S)) anyContact = true;
-      }
-    }
-  }
-  // рука стоит на поверхности без движения: опора без залипания, трение об пол
-  for (const H of hands) {
-    if (!H.supporting) continue;
-    const into = V.dot(H.normal);
-    if (into < 0) V.addScaledVector(H.normal, -into);
-    if (H.normal.y > 0.5) { const f = Math.exp(-10 * dt); V.x *= f; V.z *= f; }
-  }
+  if (inXR) anyContact = handsPhysics(dt, headL, S);
 
   const sample = _v2.set(P.x - beforeHands.x, P.y - beforeHands.y, P.z - beforeHands.z).divideScalar(Math.max(dt, 1e-4));
   const previous = pushHistory[pushIndex];

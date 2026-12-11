@@ -483,6 +483,29 @@ export function buildRecycler() {
 /* Каталог предметов                                                   */
 /* ------------------------------------------------------------------ */
 
+
+// Камера-планшет: экран с кнопками смотрит в +Z, объектив сзади (-Z). Размер 0.34 x 0.30 м.
+export const CAMERA_TABLET = { w: 0.34, h: 0.30, prev: [0.30, 0.169, 0.0, 0.0555], panel: [0.30, 0.108, 0.0, -0.086] };
+function makeCameraTablet() {
+  const g = new THREE.Group();
+  const body = new THREE.MeshStandardMaterial({ color: '#2b3036', roughness: 0.6, metalness: 0.3 });
+  const rim = new THREE.MeshStandardMaterial({ color: '#4a5159', roughness: 0.5, metalness: 0.4 });
+  const glass = new THREE.MeshStandardMaterial({ color: '#10222f', roughness: 0.1, metalness: 0.6 });
+  const b = new THREE.Mesh(new THREE.BoxGeometry(CAMERA_TABLET.w, CAMERA_TABLET.h, 0.022), body);
+  g.add(b);
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(CAMERA_TABLET.w + 0.01, CAMERA_TABLET.h + 0.01, 0.012), rim);
+  frame.position.z = -0.002; g.add(frame);
+  const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.052, 0.04, 20), rim);
+  lens.rotation.x = Math.PI / 2; lens.position.set(0.09, 0.07, -0.03); g.add(lens);
+  const lg = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.01, 20), glass);
+  lg.rotation.x = Math.PI / 2; lg.position.set(0.09, 0.07, -0.052); g.add(lg);
+  const flash = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.02, 0.01), rim);
+  flash.position.set(0.0, 0.1, -0.014); g.add(flash);
+  const led = new THREE.Mesh(new THREE.SphereGeometry(0.008, 8, 6), new THREE.MeshBasicMaterial({ color: '#5a2a2a' }));
+  led.position.set(-0.14, 0.135, 0.013); led.name = 'rec-led'; g.add(led);
+  return g;
+}
+
 export const ITEM_DEFS = {
   woodPick: { name: 'Деревянная кирка', price: 60, scale: 0.65, radius: 0.12, grip: [0, -0.1, 0], hold: [0, 0.55, -0.83], tool: 'pick', tier: 'wood', tips: [[-0.62, 0.25, 0], [0.62, 0.25, 0]], build: () => makePick(false) },
   ironPick: { name: 'Железная кирка', price: 180, scale: 0.65, radius: 0.12, grip: [0, -0.1, 0], hold: [0, 0.55, -0.83], tool: 'pick', tier: 'iron', tips: [[-0.62, 0.25, 0], [0.62, 0.25, 0]], build: () => makePick(true) },
@@ -490,6 +513,7 @@ export const ITEM_DEFS = {
   chainsaw: { name: 'Бензопила', price: 750, scale: 0.6, radius: 0.13, grip: [-0.22, 0.2, 0], holdX: true, tool: 'chainsaw', tier: 'chainsaw', tips: [[0.2, 0.02, 0], [0.35, 0.02, 0], [0.5, 0.02, 0], [0.68, 0.02, 0]], build: makeChainsaw },
   dynamite: { name: 'Динамит', price: 90, scale: 0.75, radius: 0.07, grip: [0, -0.06, 0], hold: [0, 0.8, -0.6], tool: 'dynamite', fuseTip: [0.106, 0.42, 0.025], button: [-0.034, 0.29, 0], build: makeDynamite },
   backpack: { name: 'Мешок для руды', price: 350, scale: 0.9, radius: 0.22, tool: 'backpack', build: makeBackpack },
+  camera: { name: 'Камера', price: 0, scale: 1, radius: 0.18, grip: [0, 0, 0], tool: 'camera', build: makeCameraTablet },
 };
 export const SHOP_ORDER = ['woodPick', 'ironPick', 'backpack', 'dynamite', 'axe', 'chainsaw'];
 export const SPAWNABLE_ITEMS = ['woodPick', 'ironPick', 'axe', 'chainsaw', 'dynamite', 'backpack'];
@@ -523,5 +547,6 @@ ITEM_DEFS.chainsaw.shape = [
   [0.12, 0.01, 0, 0.06], [0.24, 0.01, 0, 0.06], [0.36, 0.01, 0, 0.06], [0.48, 0.01, 0, 0.06], [0.6, 0.01, 0, 0.06], [0.7, 0.01, 0, 0.06],
   [-0.3, 0.22, 0, 0.05], [-0.12, 0.26, 0, 0.05], [0.03, 0.2, 0, 0.05], [-0.34, -0.12, 0, 0.05], [-0.1, -0.2, 0, 0.05],
 ];
+ITEM_DEFS.camera.shape = [[0, 0, 0, 0.1], [0.11, 0.09, 0, 0.06], [-0.11, 0.09, 0, 0.06], [0.11, -0.09, 0, 0.06], [-0.11, -0.09, 0, 0.06]];
 ITEM_DEFS.dynamite.shape = [[0, -0.19, 0, 0.075], [0, -0.06, 0, 0.075], [0, 0.07, 0, 0.075], [0, 0.2, 0, 0.075]];
 ITEM_DEFS.backpack.shape = [[0, -0.18, 0, 0.2], [0, 0.04, 0, 0.2], [0, 0.22, 0, 0.18]];

@@ -3,6 +3,7 @@
 // Все размеры в метрах. Лицо модели смотрит в -Z (как камера).
 
 import { makeTextureCanvas } from './common.js';
+import { MonkeySkin } from './monkey.js';
 
 // Настройки кисти. Если на твоём контроллере кисть повёрнута не так - меняй эти два угла (градусы).
 export const HAND_TILT = { x: -20, y: 0, z: 0 };
@@ -111,7 +112,9 @@ export function buildHandModel(THREE, mats, mirror) {
   const hand = {
     root, model, fingers, tips,
     // 0..1 для каждого пальца
+    curl: [0.05, 0.05, 0.05],
     setCurl(thumb, index, middle) {
+      hand.curl[0] = thumb; hand.curl[1] = index; hand.curl[2] = middle;
       const apply = (name, c) => {
         const mx = FINGER_MAX[name];
         fingers[name].forEach((p, i) => { p.rotation.y = c * mx[i]; });
@@ -219,10 +222,50 @@ export class Avatar {
     this._q = new THREE.Quaternion();
     this._e = new THREE.Euler();
     this.reach = UPPER + FORE;
+    this.skin = null;
+    this.headVis = true;
+    Avatar.instances.push(typeof WeakRef !== 'undefined' ? new WeakRef(this) : { deref: () => this });
+    if (Avatar.proto) this._attachSkin();
   }
 
-  setHeadVisible(v) { this.head.visible = v; }
-  setArmVisible(h, v) { this.armVisible[h] = v; this.arms[h].arm.visible = v; this.arms[h].hand.root.visible = v; }
+  static installSkin(proto) {
+    Avatar.proto = proto;
+    Avatar.instances = Avatar.instances.filter((r) => r.deref());
+    for (const r of Avatar.instances) { const av = r.deref(); if (av && !av.skin) av._attachSkin(); }
+  }
+
+  _attachSkin() {
+    try {
+      this.skin = new MonkeySkin(this.THREE, Avatar.proto);
+      this.root.add(this.skin.holder);
+      this.skin.setHeadVisible(this.headVis);
+      this.skin.setArmVisible(0, this.armVisible[0]); this.skin.setArmVisible(1, this.armVisible[1]);
+      this.head.visible = false;
+      for (const g of this.segs) g.visible = false;
+      for (const A of this.arms) { A.arm.visible = false; A.hand.root.visible = false; }
+      this.neckLink.visible = false;
+      this._skinUpdate();
+    } catch (e) {
+      console.warn('скин обезьяны отключён', e);
+      if (this.skin) this.skin.dispose();
+      this.skin = null;
+      this.head.visible = this.headVis;
+      for (const g of this.segs) g.visible = true;
+      for (let h = 0; h < 2; h++) this.setArmVisible(h, this.armVisible[h]);
+    }
+  }
+
+  _skinUpdate() {
+    if (!this.skin) return;
+    try { this.skin.update(this); } catch (e) { console.warn('скин: ошибка обновления, откат на примитивы', e); this.skin.dispose(); this.skin = null; this.head.visible = this.headVis; for (const g of this.segs) g.visible = true; for (let h = 0; h < 2; h++) this.setArmVisible(h, this.armVisible[h]); }
+  }
+
+  setHeadVisible(v) { this.headVis = v; if (this.skin) this.skin.setHeadVisible(v); else this.head.visible = v; }
+  setArmVisible(h, v) {
+    this.armVisible[h] = v;
+    if (this.skin) { this.skin.setArmVisible(h, v); return; }
+    this.arms[h].arm.visible = v; this.arms[h].hand.root.visible = v;
+  }
   tipWorld(h, finger, out) { return this.arms[h].hand.tips[finger].getWorldPosition(out); }
   get hands() { return this.arms.map((a) => a.hand); }
 
@@ -243,13 +286,23 @@ export class Avatar {
       A.elbowPos.copy(elbow);
     }
     this.root.updateMatrixWorld(true);
+    this._skinUpdate();
   }
 
   // head: {pos, quat}; hands: [{pos, quat, curl:[thumb,index,middle]}, ...] (0 - левая)
   setPose(head, hands, dt = 0.016, bodyAnchor = head.pos, torsoQuaternion = head.quat, rig = null) {
     const THREE = this.THREE;
-    const e = this._e.setFromQuaternion(torsoQuaternion, 'YXZ');
-    const yaw = e.y, pitch = e.x, roll = e.z;
+    // устойчивые yaw/pitch/roll без переворота при взгляде вниз/вверх
+    const tf = this._tf || (this._tf = new THREE.Vector3()), tu = this._tu || (this._tu = new THREE.Vector3()), tr = this._tr || (this._tr = new THREE.Vector3());
+    tf.set(0, 0, -1).applyQuaternion(torsoQuaternion);
+    tu.set(0, 1, 0).applyQuaternion(torsoQuaternion);
+    tr.set(1, 0, 0).applyQuaternion(torsoQuaternion);
+    const sg = tf.y < 0 ? 1 : -1;
+    let fx = tf.x + sg * tu.x, fz = tf.z + sg * tu.z;
+    if (fx * fx + fz * fz < 1e-8) { fx = tf.x; fz = tf.z; }
+    const yaw = Math.atan2(-fx, -fz);
+    const pitch = Math.asin(THREE.MathUtils.clamp(tf.y, -1, 1));
+    const roll = Math.asin(THREE.MathUtils.clamp(tr.y, -1, 1));
     this.bodyYaw = yaw;
     const by = yaw;
 
@@ -269,7 +322,7 @@ export class Avatar {
     const headBottom = this._headBottom.set(0, -0.125, 0).applyQuaternion(head.quat).add(head.pos);
     const neckDir = this._neckDir.subVectors(headBottom, neck);
     const neckLength = neckDir.length();
-    this.neckLink.visible = neckLength > 0.09;
+    this.neckLink.visible = neckLength > 0.09 && !this.skin;
     if (this.neckLink.visible) {
       this.neckLink.position.copy(neck).add(headBottom).multiplyScalar(0.5);
       this.neckLink.quaternion.setFromUnitVectors(this._up, neckDir.normalize());
@@ -315,6 +368,7 @@ export class Avatar {
       this._ik(A, wristT, pole);
     }
     this.root.updateMatrixWorld(true);
+    this._skinUpdate();
   }
 
   _ik(A, target, pole) {
@@ -348,6 +402,9 @@ export class Avatar {
     A.wrist.position.copy(target);
   }
 }
+
+Avatar.proto = null;
+Avatar.instances = [];
 
 // Удобные константы для игры
 export const AVATAR_DIMS = { UPPER, FORE, SEG, SEG_LEN, REACH: UPPER + FORE };

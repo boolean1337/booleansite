@@ -205,6 +205,7 @@ export function createGameplay(ctx) {
     it.dead = true;
     if (it.held >= 0) { hands[it.held].item = null; it.held = -1; }
     if (S.worn === it) S.worn = null;
+    if (it === camItem) { camItem = null; if (camPanel) { camPanel.dispose(); camPanel = null; } cam.setItem(null); menu.dirty = true; }
     root.remove(it.mesh);
     ctx.toDisposeTree(it.mesh);
     const i = S.items.indexOf(it);
@@ -253,12 +254,31 @@ export function createGameplay(ctx) {
 
   // якорь рюкзака на спине
   const headFwd = new THREE.Vector3();
+  const _bu = new THREE.Vector3();
   function bodyFwd(out) {
-    out.set(0, 0, -1).applyQuaternion(ctx.camera.quaternion); out.y = 0;
-    if (out.lengthSq() < 1e-4) out.set(0, 0, -1);
+    // устойчиво при взгляде вниз/вверх: добавляем «верх» головы, он смотрит вперёд при наклоне вниз
+    out.set(0, 0, -1).applyQuaternion(ctx.camera.quaternion);
+    _bu.set(0, 1, 0).applyQuaternion(ctx.camera.quaternion);
+    const sg = out.y < 0 ? 1 : -1;
+    out.x += sg * _bu.x; out.z += sg * _bu.z; out.y = 0;
+    if (out.lengthSq() < 1e-6) out.set(0, 0, -1);
     return out.normalize();
   }
+  const _bq = new THREE.Quaternion(), _bflip = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+  const _bv = new THREE.Vector3();
+  // рюкзак привязан к торсу: сегмент 2 спины, смещение назад в системе сегмента
+  function backFrame(outPos, outQuat) {
+    const av = ctx.avatar;
+    if (!av || !av.segs || !av.segs[2]) return false;
+    const seg = av.segs[2];
+    seg.getWorldQuaternion(_bq);
+    seg.getWorldPosition(outPos);
+    outPos.add(_bv.set(0, 0.02, 0.17).applyQuaternion(_bq));
+    if (outQuat) outQuat.copy(_bq).multiply(_bflip);
+    return true;
+  }
   function backAnchor(out) {
+    if (backFrame(out, null)) return out;
     const f = bodyFwd(headFwd), s = ctx.getScale();
     return out.set(headWorld.x - f.x * 0.2 * s, headWorld.y - 0.4 * s, headWorld.z - f.z * 0.2 * s);
   }
@@ -536,16 +556,22 @@ export function createGameplay(ctx) {
   }
 
   /* ---- рюкзак ---- */
+  const _wq = new THREE.Quaternion();
   function updatePack(it, dt) {
     if (it.worn) {
-      const f = bodyFwd(v1);
-      const target = Math.atan2(f.x, f.z);
-      let d = target - it.wornYaw; d = Math.atan2(Math.sin(d), Math.cos(d));
-      it.wornYaw += d * Math.min(1, dt * 8);
-      backAnchor(it.pos);
-      it.mesh.quaternion.setFromAxisAngle(Y, it.wornYaw);
+      if (backFrame(it.pos, _wq)) {
+        if (!it.wornInit) { it.mesh.quaternion.copy(_wq); it.wornInit = true; }
+        else it.mesh.quaternion.slerp(_wq, Math.min(1, dt * 16));
+      } else {
+        const f = bodyFwd(v1);
+        const target = Math.atan2(f.x, f.z);
+        let d = target - it.wornYaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+        it.wornYaw += d * Math.min(1, dt * 8);
+        backAnchor(it.pos);
+        it.mesh.quaternion.setFromAxisAngle(Y, it.wornYaw);
+      }
       it.vel.set(0, 0, 0);
-    }
+    } else it.wornInit = false;
     // высыпание как из стакана: только когда горловина смотрит ниже горизонта
     if (!it.worn && it.contents.length) {
       v1.set(0, 1, 0).applyQuaternion(it.mesh.quaternion);
@@ -631,7 +657,7 @@ export function createGameplay(ctx) {
     it.pos.copy(it.holdOff).applyQuaternion(H.quat).add(H.world);
     it.mesh.quaternion.copy(H.quat).multiply(it.holdQ);
     // форма предмета как продолжение руки: физика игрока толкается ею от мира
-    if (it.kind === 'tool' && it.key !== 'backpack') {
+    if (it.kind === 'tool' && it.key !== 'backpack' && it.key !== 'camera') {
       if (!H.extra || H.extra.length !== it.shape.length) H.extra = it.shape.map(() => [0, 0, 0, 0]);
       for (let i = 0; i < it.shape.length; i++) {
         const c = it.shape[i];
@@ -853,7 +879,7 @@ export function createGameplay(ctx) {
       wide(1, 'Создать предмет', () => spawnItemFront());
       tog(2, 'Пушка предметов', O.gun === 'item', () => { O.gun = O.gun === 'item' ? null : 'item'; });
       wide(3, 'Динамит с зажжённым фитилём', () => { const it = ITEM_DEFS.dynamite && makeItem('tool', 'dynamite', spawnPointFront(1).add(new THREE.Vector3(0, 0.4, 0))); lightDynamite(it); });
-      wide(4, 'Убрать все предметы', () => { for (const it of S.items.slice()) if (it.held < 0 && !it.worn) removeItem(it); });
+      wide(4, 'Убрать все предметы', () => { for (const it of S.items.slice()) if (it.held < 0 && !it.worn && it.key !== 'camera') removeItem(it); });
     } else if (O.tab === 2) {
       spinner(0, 'Размер', ctx.getScale().toFixed(2) + 'x', () => ctx.setScale(Math.max(0.2, +(ctx.getScale() * 0.8).toFixed(3))), () => ctx.setScale(Math.min(5, +(ctx.getScale() * 1.25).toFixed(3))));
       tog(1, 'Полёт (триггер)', O.fly, () => { O.fly = !O.fly; });
@@ -872,13 +898,14 @@ export function createGameplay(ctx) {
       wide(5, 'Респавн на точке', () => { O.open = false; ctx.respawn(); });
     } else if (O.tab === 5) {
       const C = cam.C;
-      spinner(0, 'Режим', CAM_MODES[C.mode], () => cam.cycleMode(-1), () => cam.cycleMode(1));
-      spinner(1, 'Угол обзора (FOV)', C.fov + ' град', () => { C.fov = Math.max(30, C.fov - 5); }, () => { C.fov = Math.min(120, C.fov + 5); });
-      spinner(2, 'Плавность', Math.round(C.smooth * 100) + '%', () => { C.smooth = Math.max(0, +(C.smooth - 0.1).toFixed(2)); }, () => { C.smooth = Math.min(1, +(C.smooth + 0.1).toFixed(2)); });
-      wide(3, C.rec ? 'СТОП  ' + cam.fmt(C.recTime) : 'ЗАПИСЬ', () => { cam.toggleRec(); p.dirty = true; }, { on: C.rec, toggle: true });
-      pair(4, 'Экран: ' + (C.preview ? 'вкл' : 'выкл'), () => { C.preview = !C.preview; p.dirty = true; }, C.facing === 'front' ? 'Камера: фронт' : 'Камера: тыл', () => { cam.setFacing(C.facing === 'front' ? 'rear' : 'front'); p.dirty = true; });
-      wide(5, 'Поставить камеру перед собой', () => { cam.placeFront(); p.dirty = true; });
-      spinner(6, 'Качество', CAM_RES[C.res][0] + 'x' + CAM_RES[C.res][1], () => { C.res = Math.max(0, C.res - 1); cam.applyRes(); }, () => { C.res = Math.min(CAM_RES.length - 1, C.res + 1); cam.applyRes(); });
+      wide(0, camItem ? 'Создать камеру заново' : 'Создать камеру', () => { spawnCamera(); p.dirty = true; });
+      wide(1, 'Убрать камеру', () => { if (camItem) removeItem(camItem); p.dirty = true; }, { disabled: !camItem });
+      tog(2, 'Экран на камере', C.preview, () => { C.preview = !C.preview; });
+      tog(3, 'Микрофон в записи', C.mic, () => { C.mic = !C.mic; });
+      spinner(4, 'Качество', CAM_RES[C.res][0] + 'x' + CAM_RES[C.res][1], () => { C.res = Math.max(0, C.res - 1); cam.applyRes(); }, () => { C.res = Math.min(CAM_RES.length - 1, C.res + 1); cam.applyRes(); });
+      wide(5, C.rec ? 'СТОП  ' + cam.fmt(C.recTime) : 'ЗАПИСЬ', () => { cam.toggleRec(); p.dirty = true; }, { on: C.rec, toggle: true });
+      p.text(camItem ? 'Камера в мире: режим ' + CAM_MODES[C.mode] : 'Камеры нет. Создай - появится планшет перед тобой', 370, row(6) + 20, 20, THEME.dim, 'center');
+      p.text('Кнопки ФОВ / СМУЗ / СТАРТ на самом планшете', 370, row(6) + 48, 20, THEME.dim, 'center');
       if (C.err) p.text(C.err.slice(0, 48), 370, 745, 16, '#d98080', 'center');
     } else {
       p.text('Монеты: ' + S.coins, 370, row(0) + 39, 36, '#d9b45a', 'center', true);
@@ -889,10 +916,47 @@ export function createGameplay(ctx) {
     }
   });
   menu.group.visible = false;
-  let camSec = -1;
+  let camSec = -1, camSec2 = -1;
   scene.add(menu.group);
   menu.redraw();
   const MENU_W = 740 / 1900;
+
+  /* ---- камера-планшет как предмет ---- */
+  let camItem = null, camPanel = null;
+  const _qPI = new THREE.Quaternion().setFromAxisAngle(Y, Math.PI);
+  function drawCamPanel(p) {
+    const C = cam.C;
+    const row = (y, label, val, minus, plus) => {
+      p.btn(8, y, 96, 66, '-', () => { minus(); p.dirty = true; });
+      p.btn(496, y, 96, 66, '+', () => { plus(); p.dirty = true; });
+      p.text(label + '  ' + val, 300, y + 34, 34, '#eef0f2', 'center', true);
+    };
+    row(4, 'ФОВ', C.fov, () => cam.setFov(C.fov - 5), () => cam.setFov(C.fov + 5));
+    row(74, 'СМУЗ', Math.round(C.smooth * 100) + '%', () => cam.setSmooth(C.smooth - 0.1), () => cam.setSmooth(C.smooth + 0.1));
+    p.btn(8, 144, 190, 66, ['ЛИЦО 1', 'ЛИЦО 3', 'СЕЛФИ', 'СВОБОДА'][C.mode], () => { cam.cycleMode(1); p.dirty = true; }, { font: 'bold 28px' });
+    const pinned = !!(camItem && camItem.pinned);
+    p.btn(206, 144, 150, 66, 'ЗАКРЕП', () => { if (camItem) camItem.pinned = !camItem.pinned; p.dirty = true; }, { on: pinned, toggle: true, font: 'bold 26px' });
+    p.btn(364, 144, 228, 66, C.rec ? 'СТОП ' + cam.fmt(C.recTime) : 'СТАРТ', () => { cam.toggleRec(); p.dirty = true; }, { on: C.rec, toggle: true, font: 'bold 30px' });
+  }
+  function spawnCamera() {
+    if (camItem) removeItem(camItem);
+    const pt = spawnPointFront(0.7).add(v1.set(0, 0.35, 0));
+    const it = makeItem('tool', 'camera', pt);
+    it.vel.set(0, 0, 0); it.spin.set(0, 0, 0);
+    v2.copy(pt);
+    mTmp.lookAt(v2, headWorld, Y);
+    it.mesh.quaternion.setFromRotationMatrix(mTmp).multiply(_qPI);   // экран к игроку
+    camItem = it;
+    camPanel = new UIPanel(600, 216, 2000, drawCamPanel);
+    camPanel.group.position.set(0, -0.086, 0.0125);
+    it.mesh.add(camPanel.group);
+    camPanel.redraw();
+    cam.setItem(it);
+    playSound('click', 0.3);
+  }
+  cam.requestSpawn = spawnCamera;
+  cam.onChange = () => { if (camPanel) camPanel.dirty = true; menu.dirty = true; };
+  const mTmp = new THREE.Matrix4();
 
   function refreshMaps() {
     ctx.Store.list().then((l) => { O.maps = l; if (O.mapIdx >= l.length) O.mapIdx = 0; menu.dirty = true; });
@@ -907,7 +971,7 @@ export function createGameplay(ctx) {
 
   function clearMapDebris() {
     ctx.clearDebris();
-    for (const it of S.items.slice()) if (it.held < 0 && !it.worn && it.key !== 'backpack' || (it.key === 'backpack' && it.held < 0 && !it.worn)) removeItem(it);
+    for (const it of S.items.slice()) if (it.held < 0 && !it.worn && it.key !== 'camera') removeItem(it);
     playSound('pop', 0.3);
   }
 
@@ -989,8 +1053,8 @@ export function createGameplay(ctx) {
     const H0 = hands[0];
     if (H0.btnA && !xPrev) { O.open = !O.open; if (O.open && O.tab === 3) refreshMaps(); playSound('click', 0.25); menu.dirty = true; }
     xPrev = H0.btnA;
-    cam.preUpdate(dt);
     handleGrabs(dt);
+    for (const it of S.items) if (it.held >= 0) updateHeld(it);   // форма предмета для физики берётся по свежей позе руки
     for (const H of hands) if (H.item) H.fist = false;
     updateFly(dt);
   }
@@ -1015,7 +1079,7 @@ export function createGameplay(ctx) {
       if (it.held >= 0) {
         updateHeld(it);
         if (it.def && it.held >= 0) updateTool(it, dt);
-      } else if (!it.worn) { handsPush(it); stepFree(it, dt); }
+      } else if (!it.worn && !it.follow && !it.pinned) { handsPush(it); stepFree(it, dt); }
       if (it.key === 'backpack') updatePack(it, dt);
       if (it.key === 'dynamite') updateDynamite(it, dt);
       if (it.dead) continue;
@@ -1027,6 +1091,11 @@ export function createGameplay(ctx) {
     updateDoors(dt);
     updateRecyclers(dt, tips.map((t) => t.p));
     updateMenu(dt, tips);
+    if (camPanel) {
+      if (cam.C.rec) { const s = Math.floor(cam.C.recTime); if (s !== camSec2) { camSec2 = s; camPanel.dirty = true; } }
+      const tp = tips.filter((t) => hands[t.h].item !== camItem && hands[t.h].squeeze < 0.5).map((t) => t.p);
+      camPanel.update(tp);
+    }
     updateGun(dt);
     updateParticles(dt);
     updateFlashes(dt);
@@ -1063,7 +1132,7 @@ export function createGameplay(ctx) {
     S.recyclers = [];
     S.doors = [];
     S.mine = null;
-    for (const it of S.items.slice()) if (it.held < 0 && !it.worn) removeItem(it);
+    for (const it of S.items.slice()) if (it.held < 0 && !it.worn && it.key !== 'camera') removeItem(it);
     parts.length = 0;
   }
 
@@ -1072,6 +1141,7 @@ export function createGameplay(ctx) {
     flying: () => O.fly,
     state: S, owner: O, makeItem, burst, explode,
     camera: cam,
+    requestCamera: () => spawnCamera(),
     cameraRender: () => cam.render([menu.group]),
   };
 }
